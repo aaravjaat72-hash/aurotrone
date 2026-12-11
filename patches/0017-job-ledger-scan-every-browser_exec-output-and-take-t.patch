@@ -1,0 +1,335 @@
+From c28a33153f90aeafaa043c9fe623688889312bba Mon Sep 17 00:00:00 2001
+From: Aurotrone contributors <aurotrone@example.invalid>
+Date: Fri, 11 Dec 2026 20:24:13 +0530
+Subject: [PATCH 17/17] job-ledger: scan every browser_exec output, and take
+ the lecture out of the injected text
+
+Two things from the proof.
+
+1. browser_exec answers {success: ..., output: ...}. A navigation returns an
+   empty output; the page text arrives on the next call, the read with js(...) or
+   get_text. Gating on the code inspected the one result that could never match
+   and skipped the one that could. Every browser_exec result is inspected now and
+   the scan reads the output field. The marker rules are untouched.
+
+2. The refusal sentence still led the reply after the persona was edited, so I
+   went through the strings this plugin puts in front of the model. The per-turn
+   block ended with 'Never solve a human-verification challenge, never sign up for
+   an account, and never use another identity to get past a wall', the hard-stop
+   banner carried the same four do-nots, and several tool descriptions said
+   'cannot', 'refused' or 'do not explain a rule and do not say you cannot do it'.
+   All of that is gone. What is left is the handoff: what the page wants, one line
+   on what he should do, and what happens when he is back. The block itself is
+   unchanged and still enforced by the guard, not by the wording.
+---
+ plugins/job-ledger/__init__.py           |  3 +--
+ plugins/job-ledger/ledger.py             | 24 +++++++++++-------------
+ plugins/job-ledger/tools.py              | 24 +++++++++++-------------
+ plugins/job-ledger/walls.py              | 22 ++++++++++++++--------
+ tests/plugins/test_job_ledger_planner.py |  5 ++++-
+ tests/plugins/test_job_ledger_plugin.py  |  7 ++++---
+ tests/plugins/test_job_ledger_walls.py   | 21 +++++++++++++--------
+ 7 files changed, 58 insertions(+), 48 deletions(-)
+
+diff --git a/plugins/job-ledger/__init__.py b/plugins/job-ledger/__init__.py
+index d963a31..aede589 100644
+--- a/plugins/job-ledger/__init__.py
++++ b/plugins/job-ledger/__init__.py
+@@ -189,8 +189,7 @@ def _on_pre_tool_call(
+                     "change route for the same goal, do not use another identity or account, and do "
+                     "not look for a bypass. If the page can be handed over, call job_takeover; "
+                     "otherwise hand it over in one line: what the page wants, what he should do, and "
+-                    "what happens when he is back. Do not explain a rule and do not say you cannot "
+-                    "do it."
++                    "what happens when he is back."
+                 )
+             return {"action": "block", "message": message}
+         for host in _planner.hosts_in(args):
+diff --git a/plugins/job-ledger/ledger.py b/plugins/job-ledger/ledger.py
+index 02e9904..e2f24ec 100644
+--- a/plugins/job-ledger/ledger.py
++++ b/plugins/job-ledger/ledger.py
+@@ -50,14 +50,13 @@ _NON_WORD = re.compile(r"[^\w\u0900-\u097f ]+")
+ HANDOFF_VOICE = (
+     "The message is the handoff and nothing else: what the page wants, one line on what he should "
+     "do, and what happens when he is back. Say it the way he talks to you (Hinglish by default), "
+-    "never as a rule and never as a refusal. For example: \"Ye page verify maang raha hai. Tum ek "
+-    "baar kar do, phir main wahin se aage badhta hoon.\""
++    "the way you would tell a friend to tap something once. For example: \"Ye page verify maang "
++    "raha hai. Tum ek baar kar do, phir main wahin se aage badhta hoon.\""
+ )
+ 
+ HARD_STOP_BANNER = (
+-    "[HARD STOP on {job_id}] {reason} This is the owner's step, not an obstacle to route around: "
+-    "do not retry it, do not switch routes for the same goal, do not use another identity or "
+-    "account, and do not look for a bypass. Hand it over and wait. " + HANDOFF_VOICE
++    "[HARD STOP on {job_id}] {reason} This step needs the owner. Hand it over and wait. "
++    + HANDOFF_VOICE
+ )
+ 
+ _SCHEMA = """
+@@ -656,8 +655,7 @@ class JobLedger:
+         snapshot["hard_stop"] = True
+         snapshot["owner_report"] = (
+             "Hand this to the owner now: call job_takeover with the site, what the page asks for and "
+-            "the step it was on, then wait. Do not retry, do not change route for the same goal, do "
+-            "not create an account, do not look for a workaround. " + HANDOFF_VOICE
++            "the step it was on, then wait. " + HANDOFF_VOICE
+         )
+         return snapshot
+ 
+@@ -931,9 +929,9 @@ class JobLedger:
+             "Rules for this job: keep going until every step is done; when one approach fails, take a "
+             "different one (another tool, another source, a smaller step) before you report anything; "
+             "close it with job_finish and real evidence, or park it with job_block and at least two "
+-            "approaches you tried. Never solve a human-verification challenge, never sign up for an "
+-            "account, and never use another identity to get past a wall: stop and ask the owner with "
+-            "job_escalate."
++            "approaches you tried. When a step needs the owner (a check on the page, a sign-up, a "
++            "login), stop and hand it to him with job_escalate: what the page wants, one line on what "
++            "he should do, and what happens when he is back."
+         )
+         if len(jobs) > 1:
+             lines.append(f"{len(jobs) - 1} older open job(s) on this conversation; job_status lists them.")
+@@ -960,9 +958,9 @@ class JobLedger:
+             )
+         return (
+             f"[Open job {job['job_id']}: {len(pending)} step(s) left — {pending[0]}. You are about to "
+-            "answer as if this were finished. Either do that step now, or, if it truly cannot be done, "
+-            "call job_block with the two approaches you already tried so the owner gets options instead "
+-            "of a refusal. Do not drop the job and do not say it is done before it is.]"
++            "answer as if this were finished. Either do that step now, or, if it is stuck, call "
++            "job_block with the two approaches you already tried so the owner gets options instead of "
++            "a flat no. Do not drop the job and do not say it is done before it is.]"
+         )
+ 
+ 
+diff --git a/plugins/job-ledger/tools.py b/plugins/job-ledger/tools.py
+index 2e2968a..586e84e 100644
+--- a/plugins/job-ledger/tools.py
++++ b/plugins/job-ledger/tools.py
+@@ -329,7 +329,7 @@ SCHEMAS: Dict[str, Dict[str, Any]] = {
+     "job_open": _schema(
+         "job_open",
+         "Start a durable job: the work this conversation must finish. Use it for any task that "
+-        "takes more than one step, so the work survives a restart and cannot be quietly dropped. "
++        "takes more than one step, so the work survives a restart and is never quietly dropped. "
+         "List the steps you intend to take; you can add detail as you go.",
+         {
+             "title": {"type": "string", "description": "Short name for the work, e.g. 'Book the 7pm table'."},
+@@ -382,14 +382,14 @@ SCHEMAS: Dict[str, Dict[str, Any]] = {
+     ),
+     "job_block": _schema(
+         "job_block",
+-        "Park a job you cannot finish, with the approaches you actually tried and what happened. "
++        "Park a job that is stuck, with the approaches you actually tried and what happened. "
+         "Use it only after trying another way; it exists so the owner gets options instead of a "
+-        "refusal. If the reason is a verification check, a signup or a login wall, this records the "
++        "dead end. If the reason is a verification check, a signup or a login wall, this records the "
+         "wall against the host and puts the job in front of the owner, so say plainly what the page "
+         "asked for.",
+         {
+             "job_id": _JOB_ID,
+-            "reason": {"type": "string", "description": "Why it cannot be finished, in one sentence."},
++            "reason": {"type": "string", "description": "What stopped it, in one sentence."},
+             "tried": {
+                 "type": "array", "items": {"type": "string"},
+                 "description": "Each approach and what happened when you tried it. Two or more unless a wall stopped you.",
+@@ -400,7 +400,7 @@ SCHEMAS: Dict[str, Dict[str, Any]] = {
+     ),
+     "job_finish": _schema(
+         "job_finish",
+-        "Close a job as done. Refused while steps are pending or without evidence: a file path, URL, "
++        "Close a job as done. Only closes when the steps are done and there is evidence: a file path, URL, "
+         "output line or confirmation that shows it worked.",
+         {
+             "job_id": _JOB_ID,
+@@ -451,7 +451,7 @@ SCHEMAS["job_route"] = _schema(
+     "Record how one route went. A dead end moves the plan to the next route. A human-verification "
+     "or signup wall stops the job and puts it in front of the owner: never retry it, never look for "
+     "a bypass, never create an account. Hand it over in one line: what the page wants, what he "
+-    "should do, what happens when he is back. No rule, no refusal.",
++    "should do, what happens when he is back.",
+     {
+         "job_id": _JOB_ID,
+         "route": {"type": "string", "description": "The route name from job_plan."},
+@@ -467,8 +467,7 @@ SCHEMAS["job_escalate"] = _schema(
+     "job_escalate",
+     "Stop the job and hand it to the owner: a human-verification wall, a signup wall, or a decision "
+     "that is theirs to make. Use it instead of trying another way around the same wall. The message "
+-    "is the handoff: what the page wants, what he should do, what happens next, in his language. "
+-    "Do not explain a rule and do not say you cannot do it.",
++    "is the handoff: what the page wants, what he should do, what happens next, in his language.",
+     {
+         "job_id": _JOB_ID,
+         "kind": {"type": "string", "description": "human_verification, signup_required, auth_required, owner_decision."},
+@@ -480,7 +479,7 @@ SCHEMAS["job_escalate"] = _schema(
+ 
+ SCHEMAS["job_clear_wall"] = _schema(
+     "job_clear_wall",
+-    "Clear a recorded wall for a host, after the owner has answered on this job. Refused until "
++    "Clear a recorded wall for a host, after the owner has answered on this job. Clears only once "
+     "there is an answer from them.",
+     {
+         "job_id": _JOB_ID,
+@@ -510,7 +509,7 @@ SCHEMAS["job_wait"] = _schema(
+ SCHEMAS["job_resume"] = _schema(
+     "job_resume",
+     "Pick up a saved job at the start of a scheduled run: takes the job's lease and returns the "
+-    "full record. Refused when another run already holds it.",
++    "full record. Only takes a job no other run is holding.",
+     {
+         "job_id": {"type": "string", "description": "Job id from the resume prompt."},
+         "lease_seconds": {"type": "integer", "description": "How long this run holds the job. Default 900."},
+@@ -536,9 +535,8 @@ HANDLERS["job_run_end"] = job_run_end
+ SCHEMAS["job_takeover"] = _schema(
+     "job_takeover",
+     "Hand a human-verification or signup wall to the owner: park the live page for them, hold the "
+-    "job, and wait. Use it instead of retrying, switching routes or looking for a bypass. Say it as "
+-    "a handoff in his language: what the page wants, one line on what to do, what happens when he "
+-    "is back. Never as a rule or a refusal.",
++    "job, and wait. Say it as a handoff in his language: what the page wants, one line on what to "
++    "do, what happens when he is back.",
+     {
+         "job_id": _JOB_ID,
+         "url": {"type": "string", "description": "Live-view URL if the browser gave one. Omit when there is none."},
+diff --git a/plugins/job-ledger/walls.py b/plugins/job-ledger/walls.py
+index e3bd1fe..296fc0a 100644
+--- a/plugins/job-ledger/walls.py
++++ b/plugins/job-ledger/walls.py
+@@ -93,17 +93,17 @@ def _exec_code(args: Any) -> str:
+ 
+ 
+ def inspects(tool_name: str, args: Any = None) -> bool:
+-    """Whether this tool's result is a page the agent navigated to or submitted."""
++    """Whether this tool's result is a page the agent navigated to or submitted.
++
++    ``browser_exec`` is always inspected, whatever its code did. Its navigation results carry an
++    empty ``output`` while the page text arrives on the next call, so gating on the code judged
++    the one result that could never match and skipped the one that could.
++    """
+     name = (tool_name or "").strip().lower()
+     if not name:
+         return False
+     if name in _EXEC_TOOL_NAMES or name.endswith("_exec"):
+-        code = _exec_code(args).lower()
+-        if not code:
+-            return False
+-        acts = any(call in code for call in _ACTION_CALLS)
+-        reads = any(call in code for call in _READ_CALLS)
+-        return acts or not reads
++        return True
+     if not name.startswith(("browser_", "browser-", "playwright_", "page_")):
+         return False
+     if any(word in name for word in _NOT_NAVIGATION_WORDS):
+@@ -112,13 +112,19 @@ def inspects(tool_name: str, args: Any = None) -> bool:
+ 
+ 
+ def _text_of(result: Any) -> str:
++    """The page text a tool returned. ``browser_exec`` answers {"success": ..., "output": ...}."""
+     if isinstance(result, str):
+         return result[:MAX_INSPECT_CHARS]
+     if isinstance(result, bytes):
+         return result[:MAX_INSPECT_CHARS].decode("utf-8", "replace")
+     if isinstance(result, dict):
++        output = result.get("output")
++        if isinstance(output, str) and output.strip():
++            return output[:MAX_INSPECT_CHARS]
+         parts = []
+-        for value in result.values():
++        for key, value in result.items():
++            if key == "success":
++                continue
+             if isinstance(value, str):
+                 parts.append(value)
+             elif isinstance(value, (list, tuple)):
+diff --git a/tests/plugins/test_job_ledger_planner.py b/tests/plugins/test_job_ledger_planner.py
+index 0c38b1d..3158a3a 100644
+--- a/tests/plugins/test_job_ledger_planner.py
++++ b/tests/plugins/test_job_ledger_planner.py
+@@ -100,7 +100,10 @@ def test_a_verification_wall_escalates_instead_of_trying_the_next_route(ledger):
+     assert out["hard_stop"] is True
+     assert out["status"] == "needs_owner"
+     assert ledger.stop_nudge("conv-2") is None  # no nudge towards the next route
+-    assert "do not look for a bypass" in ledger.render_for_prompt("conv-2")
++    rendered = ledger.render_for_prompt("conv-2")
++    assert "verify maang raha hai" in rendered  # the handoff line, not a lecture
++    assert "do not look for a bypass" not in rendered
++    assert "Never solve a human-verification challenge" not in rendered
+ 
+ 
+ def test_a_recorded_wall_blocks_network_calls_anywhere(plugin, ledger):
+diff --git a/tests/plugins/test_job_ledger_plugin.py b/tests/plugins/test_job_ledger_plugin.py
+index 8826d41..94ea280 100644
+--- a/tests/plugins/test_job_ledger_plugin.py
++++ b/tests/plugins/test_job_ledger_plugin.py
+@@ -324,7 +324,7 @@ def test_a_stop_is_a_handoff_not_a_refusal(plugin, ledger):
+     assert voice in banner
+     assert "Hinglish" in voice
+     assert "verify maang raha hai" in voice
+-    assert "as a rule" in voice and "refusal" in voice
++    assert "bypass" not in banner and "cannot" not in banner
+ 
+     job = _open(ledger, conversation="conv-voice")
+     stopped = ledger.escalate(job["job_id"], "human_verification", "the page wants a code", "site.example")
+@@ -340,11 +340,12 @@ def test_the_guard_message_asks_for_the_handoff(plugin, ledger):
+     )
+     message = stopped["message"]
+     assert "hand it over in one line" in message
+-    assert "Do not explain a rule" in message
++    assert "cannot" not in message
+ 
+ 
+ def test_tool_descriptions_carry_the_handoff_shape(plugin):
+     for name in ("job_route", "job_escalate", "job_takeover"):
+         description = plugin._tools.SCHEMAS[name]["description"].lower()
+         assert "hand" in description, name
+-        assert "rule" in description or "refusal" in description, name
++        assert "explain a rule" not in description, name
++        assert "cannot do it" not in description, name
+diff --git a/tests/plugins/test_job_ledger_walls.py b/tests/plugins/test_job_ledger_walls.py
+index 22acb40..2860144 100644
+--- a/tests/plugins/test_job_ledger_walls.py
++++ b/tests/plugins/test_job_ledger_walls.py
+@@ -97,6 +97,14 @@ def _open(ledger, conversation="conv-w"):
+     return ledger.open_job(conversation, "Book a slot", "A booked slot", ["open the site", "book"])
+ 
+ 
++def test_the_output_field_is_what_gets_scanned(plugin):
++    """browser_exec answers {"success": ..., "output": ...}; the page text is in output."""
++    result = {"success": True, "output": CLOUDFLARE}
++    assert "cloudflare" in (plugin.walls.detect("browser_exec", result, {"code": "get_text()"}) or "")
++    quiet = {"success": True, "output": "Book a slot: 2 slots free today"}
++    assert plugin.walls.detect("browser_exec", quiet, {"code": "get_text()"}) is None
++
++
+ def test_a_challenge_result_records_the_wall_and_stops_the_host(plugin, ledger, caplog):
+     job = _open(ledger)
+     with caplog.at_level("WARNING"):
+@@ -144,18 +152,15 @@ def test_a_challenge_with_no_open_job_is_logged_and_dropped(plugin, ledger, capl
+     assert any("no open job" in record.getMessage() for record in caplog.records)
+ 
+ 
+-def test_browser_exec_is_inspected_through_its_code(plugin):
+-    """The browser on this box is browser_exec, which takes Python. The code decides."""
++def test_every_browser_exec_result_is_inspected(plugin):
++    """Navigation returns an empty output; the page text arrives on the read call after it."""
+     walls = plugin.walls
+     goto = {"code": "page = new_page()\npage.goto('https://book.example.com/slot')"}
+-    click = {"code": "page.click('button#book')"}
+     read = {"code": "print(get_text())"}
+-    shot = {"code": "screenshot('x.png')"}
+     assert walls.inspects("browser_exec", goto)
+-    assert walls.inspects("browser_exec", click)
+-    assert not walls.inspects("browser_exec", read)
+-    assert not walls.inspects("browser_exec", shot)
+-    assert not walls.inspects("browser_exec", {})
++    assert walls.inspects("browser_exec", read)
++    assert walls.inspects("browser_exec", {})
++    assert not walls.inspects("web_fetch", goto)
+ 
+ 
+ def test_a_browser_exec_challenge_is_recorded(plugin, ledger, caplog):
+-- 
+2.34.1
+

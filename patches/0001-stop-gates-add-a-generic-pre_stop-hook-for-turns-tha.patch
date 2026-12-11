@@ -1,0 +1,205 @@
+From d28f45955853574f0896ab510ce474b5b6be3414 Mon Sep 17 00:00:00 2001
+From: Aurotrone contributors <aurotrone@example.invalid>
+Date: Fri, 11 Dec 2026 20:24:13 +0530
+Subject: [PATCH 01/17] stop gates: add a generic pre_stop hook for turns that
+ edited no files
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+pre_verify already lets a plugin keep a turn alive, but only after code edits: it fires on
+_turn_file_mutation_paths. Work that touches no files — a booking that never got submitted, a
+form that stalled, a search that stopped before it had the answer — had no way to say "not
+finished yet" and the turn ended with a partial answer.
+
+pre_stop is the same directive one gate later: fires when the model is about to finish with a
+text answer and every earlier gate declined, accepts {"action": "continue", "message"} (or
+the Claude-Code Stop shape), and is bounded by agent.max_pre_stop_nudges (default 2) so a hook
+that always continues cannot trap the loop. It costs nothing when no plugin registers it.
+
+Generic surface, no plugin-specific logic in core: the message comes from the plugin, core only
+relays it. Three files and a new agent/stop_hooks.py; no docs tree in this checkout, so no
+docs hunks.
+---
+ agent/stop_hooks.py      | 40 ++++++++++++++++++++++++++++++++++++++
+ agent/turn_context.py    |  2 +-
+ agent/turn_stop_gates.py | 42 ++++++++++++++++++++++++++++++++++++++--
+ hermes_cli/plugins.py    | 27 +++++++++++++++++++++++++-
+ 4 files changed, 107 insertions(+), 4 deletions(-)
+ create mode 100644 agent/stop_hooks.py
+
+diff --git a/agent/stop_hooks.py b/agent/stop_hooks.py
+new file mode 100644
+index 0000000..84a6ff2
+--- /dev/null
++++ b/agent/stop_hooks.py
+@@ -0,0 +1,40 @@
++"""Budget for the generic ``pre_stop`` round-end gate.
++
++``pre_stop`` is the plugin surface for "this turn should not end yet": it fires when the
++model has produced a final answer and every earlier gate declined, and a
++``{"action": "continue", "message"}`` return (or Claude-Code Stop ``{"decision": "block",
++"reason"}``) hands the turn back to the loop with that message as a user-role nudge.
++
++Unlike ``pre_verify`` it is not tied to code edits, so work that has nothing to do with
++files — a booking, a form, a search that has not finished — can use it. It costs nothing
++when no plugin registers it, and the budget below bounds a plugin that always says continue.
++"""
++
++from __future__ import annotations
++
++from typing import Any, Optional
++
++DEFAULT_MAX_PRE_STOP_NUDGES = 2
++
++
++def max_pre_stop_nudges(config: Optional[dict[str, Any]] = None) -> int:
++    """Bound on consecutive ``pre_stop`` continue directives per turn (>= 0)."""
++    try:
++        return max(0, int(_agent_cfg(config).get("max_pre_stop_nudges")))
++    except (TypeError, ValueError):
++        return DEFAULT_MAX_PRE_STOP_NUDGES
++
++
++def _agent_cfg(config: Optional[dict[str, Any]]) -> dict[str, Any]:
++    if config is None:
++        try:
++            from hermes_cli.config import load_config
++
++            config = load_config()
++        except Exception:
++            config = {}
++    agent_cfg = config.get("agent") if isinstance(config, dict) else None
++    return agent_cfg if isinstance(agent_cfg, dict) else {}
++
++
++__all__ = ["DEFAULT_MAX_PRE_STOP_NUDGES", "max_pre_stop_nudges"]
+diff --git a/agent/turn_context.py b/agent/turn_context.py
+index 90fad55..0c84110 100644
+--- a/agent/turn_context.py
++++ b/agent/turn_context.py
+@@ -690,7 +690,7 @@ _PER_TURN_RESET_STATE: tuple[tuple[str, Any], ...] = (
+     ("_harness_metrics_turn", None),
+     ("_iteration_budget_warning_injected", False),
+     ("_run_budget_wrapup_injected", False), ("_verification_stop_nudges", 0),
+-    ("_pre_verify_nudges", 0), ("_lsp_turn_end_notes", 0),
++    ("_pre_verify_nudges", 0), ("_lsp_turn_end_notes", 0), ("_pre_stop_nudges", 0),
+ )
+ 
+ 
+diff --git a/agent/turn_stop_gates.py b/agent/turn_stop_gates.py
+index 7ac100a..d10db51 100644
+--- a/agent/turn_stop_gates.py
++++ b/agent/turn_stop_gates.py
+@@ -1,9 +1,10 @@
+ """Text-response stop gates for the conversation turn loop.
+ 
+-When the model stops with a text answer, four gates may instead append the answer as an
++When the model stops with a text answer, five gates may instead append the answer as an
+ interim row plus a user-role nudge and continue the turn: late language-server verdicts on this
+ turn's edits (a durable row, see ``_late_lsp_verdicts``), verify-on-stop (#65919),
+-the ``pre_verify`` plugin hook after code edits, and the kanban worker terminal-tool guard.
++the ``pre_verify`` plugin hook after code edits, the generic ``pre_stop`` plugin hook (any turn,
++edited or not), and the kanban worker terminal-tool guard.
+ Each keeps the candidate answer as a budget-exhaustion fallback
+ (``pending_verification_response``) and clears ``final_response`` so the finalizer can tell
+ this gate from error exits (#61631). Nothing here imports ``agent.conversation_loop`` at
+@@ -117,6 +118,31 @@ def _late_lsp_verdicts(agent) -> Optional[str]:
+             + body)
+ 
+ 
++def _pre_stop_nudge(agent, final_response, attempt: int) -> Optional[str]:
++    """The generic ``pre_stop`` gate: a plugin may keep the turn going on work that edited no
++    files (a booking, a form, a search that has not finished). No plugin, no cost."""
++    try:
++        from agent.stop_hooks import max_pre_stop_nudges
++        from hermes_cli.lifecycle import has_hook
++        from hermes_cli.plugins import get_pre_stop_continue_message
++
++        if not has_hook("pre_stop"):
++            return None
++        budget = max_pre_stop_nudges()
++        if attempt >= budget:
++            return None
++        return get_pre_stop_continue_message(
++            session_id=getattr(agent, "session_id", None) or "",
++            platform=getattr(agent, "platform", "") or "",
++            model=getattr(agent, "model", "") or "",
++            attempt=attempt, max_attempts=budget,
++            final_response=final_response if isinstance(final_response, str) else "",
++        )
++    except Exception:
++        logger.debug("pre_stop hook check failed", exc_info=True)
++        return None
++
++
+ def _append_interim_answer(agent, final_msg, messages, conversation_history, flush_fail_msg: str) -> None:
+     """Real content: persist and emit as interim so the user sees the attempted answer;
+     only the nudge is flagged synthetic (#65919). A held turn's answer (typed hidden) is not shown
+@@ -199,6 +225,18 @@ def apply_stop_gates(
+         logger.debug("pre_verify nudge issued (attempt %d)", agent._pre_verify_nudges)
+         return verdict
+ 
++    _stop_attempt = getattr(agent, "_pre_stop_nudges", 0)
++    _stop_nudge = _pre_stop_nudge(agent, final_response, _stop_attempt)
++    if _stop_nudge:
++        agent._pre_stop_nudges = _stop_attempt + 1
++        final_msg["finish_reason"] = "stop_hook_continue"
++        _append_interim_answer(
++            agent, final_msg, messages, conversation_history, "pre_stop interim flush failed"
++        )
++        verdict = _continue(_stop_nudge, "_pre_stop_synthetic")
++        logger.debug("pre_stop nudge issued (attempt %d)", agent._pre_stop_nudges)
++        return verdict
++
+     _kanban_nudge = _kanban_stop_nudge(agent, messages)
+     if _kanban_nudge:
+         agent._kanban_stop_nudges = getattr(agent, "_kanban_stop_nudges", 0) + 1
+diff --git a/hermes_cli/plugins.py b/hermes_cli/plugins.py
+index 89dd01f..369fa6a 100644
+--- a/hermes_cli/plugins.py
++++ b/hermes_cli/plugins.py
+@@ -122,7 +122,10 @@ VALID_HOOKS: set[str] = {
+     # pre_verify: once per turn when the agent edited code and is about to verify/finish. Return
+     # {"action": "continue", "message"} (or Claude-Code Stop {"decision": "block", "reason"}) to keep
+     # going; anything else finishes. Bounded by agent.max_verify_nudges.
+-    "pre_verify", "pre_api_request", "post_api_request", "api_request_error",
++    # pre_stop: the same continue directive for a turn that edited nothing (a booking, a form, a
++    # search that has not finished). Fires when the model is about to end the turn with an answer
++    # and every earlier stop gate declined. Bounded by agent.max_pre_stop_nudges.
++    "pre_verify", "pre_stop", "pre_api_request", "post_api_request", "api_request_error",
+     # pre/post_auxiliary_call: once per physical provider attempt of an auxiliary LLM call
+     # (agent/auxiliary_hooks.py — titling, compression, MoA, vision, approval, ...). Same payload
+     # shape as pre/post_api_request plus ``aux_task``; distinct events so turn-scoped
+@@ -1433,6 +1436,28 @@ def get_pre_verify_continue_message(
+     return None
+ 
+ 
++def get_pre_stop_continue_message(
++    *, session_id: str = "", platform: str = "", model: str = "", attempt: int = 0,
++    max_attempts: int = 0, final_response: str = "",
++) -> Optional[str]:
++    """Check ``pre_stop`` hooks for ``{"action": "continue", "message"}`` (or Claude-Code Stop
++    ``{"decision": "block", "reason"}``) to keep the turn going; first non-empty message wins, any
++    other return lets the turn finish. The generic counterpart to
++    :func:`get_pre_verify_continue_message` for turns that edited no files."""
++    hook_results = invoke_hook(
++        "pre_stop", session_id=session_id, platform=platform, model=model,
++        attempt=attempt, max_attempts=max_attempts, final_response=final_response,
++    )
++    for result in hook_results:
++        if not isinstance(result, dict):
++            continue
++        action = str(result.get("action") or result.get("decision") or "").strip().lower()
++        message = result.get("message") or result.get("reason")
++        if action in ("continue", "block") and isinstance(message, str) and message.strip():
++            return message.strip()
++    return None
++
++
+ def get_plugin_error_classification(
+     *, provider: str = "", model: str = "", status_code: Optional[int] = None, error_type: str = "",
+     error_code: str = "", error_message: str = "", error_body: Optional[dict[str, Any]] = None,
+-- 
+2.34.1
+

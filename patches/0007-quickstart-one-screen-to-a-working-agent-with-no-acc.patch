@@ -1,0 +1,900 @@
+From aed1e516c5d889864df947ab0c897e2398653520 Mon Sep 17 00:00:00 2001
+From: Aurotrone contributors <aurotrone@example.invalid>
+Date: Fri, 11 Dec 2026 20:24:13 +0530
+Subject: [PATCH 07/17] quickstart: one screen to a working agent, with no
+ account creation and no card
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Easy sign-up, kept honest. Three inputs: a model key, a phone number, done. The key is checked
+with one real call before anything is saved, so a truncated paste or the wrong provider's key
+fails at the prompt with a sentence that says which it was (rejected, rate limited, no credit,
+box cannot reach the internet) instead of surfacing later as an opaque 401.
+
+The free options are printed before the prompt, with the link for each, because the hard
+constraint on this box is that nothing costs money. The paid providers say plainly that they
+need a card. The flow never asks for one.
+
+The model comes from the provider's own model list rather than a hardcoded id, so nothing goes
+stale. Writes go through Hermes's own helpers — save_env_value_secure for the key, the same
+persist path hermes model uses for the model — and stop with a plain message if those helpers
+are missing rather than hand-writing YAML the agent cannot read.
+
+A provider Hermes does not know is refused before saving, with the supported list and the
+hermes model -> custom route: a config that points at a provider the agent cannot resolve is
+worse than no config.
+
+No account is created anywhere by this plugin. Account creation by the agent stays a hard stop
+in job-ledger; this is the human path that makes it unnecessary.
+
+Also: install.sh now installs both plugins.
+---
+ plugins/job-ledger/install.sh           |  12 ++
+ plugins/quickstart/README.md            |  56 +++++
+ plugins/quickstart/__init__.py          |  36 ++++
+ plugins/quickstart/cli.py               | 260 ++++++++++++++++++++++++
+ plugins/quickstart/plugin.yaml          |   7 +
+ plugins/quickstart/providers.py         | 260 ++++++++++++++++++++++++
+ tests/plugins/test_quickstart_plugin.py | 151 ++++++++++++++
+ 7 files changed, 782 insertions(+)
+ create mode 100644 plugins/quickstart/README.md
+ create mode 100644 plugins/quickstart/__init__.py
+ create mode 100644 plugins/quickstart/cli.py
+ create mode 100644 plugins/quickstart/plugin.yaml
+ create mode 100644 plugins/quickstart/providers.py
+ create mode 100644 tests/plugins/test_quickstart_plugin.py
+
+diff --git a/plugins/job-ledger/install.sh b/plugins/job-ledger/install.sh
+index a8c2b7d..46bcdf7 100755
+--- a/plugins/job-ledger/install.sh
++++ b/plugins/job-ledger/install.sh
+@@ -16,12 +16,15 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ # the plugin directory itself (plugin.yaml beside it).
+ if [ -f "$HERE/plugin/plugin.yaml" ]; then
+     PLUGIN_SRC="$HERE/plugin"
++    QUICKSTART_SRC="$HERE/plugin-quickstart"
+     PATCH_DIR="$HERE/patches"
+ elif [ -f "$HERE/plugin.yaml" ]; then
+     PLUGIN_SRC="$HERE"
++    QUICKSTART_SRC="$(cd "$HERE/.." && pwd)/quickstart"
+     PATCH_DIR="$HERE/patches"
+ else
+     PLUGIN_SRC="$HERE/plugin"
++    QUICKSTART_SRC="$HERE/plugin-quickstart"
+     PATCH_DIR="$HERE/patches"
+ fi
+ HERMES_HOME_DIR="${HERMES_HOME:-$HOME/.hermes}"
+@@ -60,10 +63,18 @@ run mkdir -p "$HERMES_HOME_DIR/plugins"
+ run rm -rf "$PLUGIN_DEST"
+ run cp -r "$PLUGIN_SRC" "$PLUGIN_DEST"
+ say "    -> $PLUGIN_DEST"
++if [ -f "$QUICKSTART_SRC/plugin.yaml" ]; then
++    run rm -rf "$HERMES_HOME_DIR/plugins/quickstart"
++    run cp -r "$QUICKSTART_SRC" "$HERMES_HOME_DIR/plugins/quickstart"
++    say "    -> $HERMES_HOME_DIR/plugins/quickstart"
++fi
+ 
+ say "2. Enable it"
+ if command -v hermes >/dev/null 2>&1; then
+     run hermes plugins enable job-ledger || say "    (enable failed; run: hermes plugins enable job-ledger)"
++    if [ -f "$HERMES_HOME_DIR/plugins/quickstart/plugin.yaml" ]; then
++        run hermes plugins enable quickstart || say "    (enable failed; run: hermes plugins enable quickstart)"
++    fi
+ else
+     say "    hermes is not on PATH here; enable it later with: hermes plugins enable job-ledger"
+ fi
+@@ -134,3 +145,4 @@ fi
+ 
+ say ""
+ say "Done. In chat: /job lists the work; 'check this again in 10 minutes' parks it."
++say "First time on this box? Run: hermes quickstart"
+diff --git a/plugins/quickstart/README.md b/plugins/quickstart/README.md
+new file mode 100644
+index 0000000..19e6b02
+--- /dev/null
++++ b/plugins/quickstart/README.md
+@@ -0,0 +1,56 @@
++# quickstart
++
++One screen to a working agent: paste a model key, type your phone number, done.
++
++```
++hermes quickstart                      # three prompts, hidden key input
++hermes quickstart --dry-run            # check the key, write nothing
++hermes quickstart --non-interactive --key ... --phone +91...
++```
++
++## What it does
++
++1. Names the free options before asking for anything, with the link for each.
++2. Takes the key (hidden input), works out which provider it belongs to from its shape, and
++   **checks it with one real call** before saving anything. A rejected key, a rate limit, an
++   account with no credit and an offline box each get their own sentence.
++3. Picks a model from the provider's own model list, so nothing is hardcoded and nothing goes
++   stale.
++4. Takes the phone number, checks it looks like a full number with a country code.
++5. Writes the key to `~/.hermes/.env` through Hermes's own secure writer, the model through
++   the same path `hermes model` uses, and the owner to
++   `~/.hermes/plugin-data/quickstart/owner.json` (mode 0600).
++6. Prints the three next steps, including the pairing message to send from that number.
++
++## What it does not do
++
++- It does not create an account anywhere, on any service.
++- It does not ask for a card, and it does not need one: the free options are the first thing
++  printed and the flow works end to end on a free key.
++- It does not write config by hand: if Hermes's own helpers are missing, it stops and says so
++  rather than producing a config the agent cannot read.
++- It does not claim a provider Hermes does not know: an unsupported provider id is refused
++  before anything is saved, with the supported list and the `hermes model -> custom` route.
++
++## Providers
++
++| Provider | Key shape | Free? |
++|---|---|---|
++| OpenRouter | `sk-or-` | free models, no card |
++| NVIDIA NIM | `nvapi-` | free developer credits |
++| Hugging Face | `hf_` | free monthly credits |
++| Anthropic | `sk-ant-` | paid, card required |
++| OpenAI | `sk-` / `sk-proj-` | paid, card required |
++
++Google AI Studio and Groq keys are recognised but not offered: Hermes has no built-in provider
++id for them here, so quickstart refuses them rather than writing a model that would not
++resolve. Add them with `hermes model -> custom`.
++
++The list is filtered at runtime against the providers this Hermes actually knows, so a
++provider that moves out of core disappears from the list instead of breaking the setup.
++
++## Tests
++
++`tests/plugins/test_quickstart_plugin.py`: key shapes, phone validation, probe success and
++both failure shapes, model preference, free-option filtering, the dry run writing nothing, and
++the non-interactive guards.
+diff --git a/plugins/quickstart/__init__.py b/plugins/quickstart/__init__.py
+new file mode 100644
+index 0000000..2530798
+--- /dev/null
++++ b/plugins/quickstart/__init__.py
+@@ -0,0 +1,36 @@
++"""quickstart — one screen to a working agent: a model key, a phone number, done.
++
++Easy sign-up, kept honest: the key is checked with one real call before it is saved, the free
++options are named before the prompt, nothing asks for a card, and no account is created by the
++agent anywhere in the path. Account creation by the agent is a hard stop in job-ledger; this
++plugin is the human path that makes it unnecessary.
++
++    hermes quickstart                      # three prompts
++    hermes quickstart --dry-run            # check the key, write nothing
++    hermes quickstart --non-interactive --key ... --phone ...
++
++Writes only through Hermes's own helpers (``save_env_value_secure`` and the model-persist
++path ``hermes model`` uses), plus ``plugin-data/quickstart/owner.json`` with mode 0600.
++"""
++
++from __future__ import annotations
++
++import logging
++
++from . import cli as _cli
++
++logger = logging.getLogger(__name__)
++
++
++def register(ctx) -> None:
++    ctx.register_cli_command(
++        "quickstart",
++        "One screen: model key, phone number, done",
++        _cli.register_cli,
++        _cli.dispatch,
++        description="Set up a model key and the owner's phone number, with no account creation",
++    )
++    logger.debug("quickstart registered: hermes quickstart")
++
++
++__all__ = ["register"]
+diff --git a/plugins/quickstart/cli.py b/plugins/quickstart/cli.py
+new file mode 100644
+index 0000000..051e920
+--- /dev/null
++++ b/plugins/quickstart/cli.py
+@@ -0,0 +1,260 @@
++"""``hermes quickstart`` — one screen: a model key, a phone number, done.
++
++Three inputs and no account creation anywhere. The key is checked with one real call before
++anything is saved, the free options are named before the prompt, and no step needs a card.
++Everything is written through Hermes's own helpers so the result is exactly what
++``hermes model`` would have written.
++
++Interactive by default; ``--non-interactive --key ... --phone ...`` for scripts, with the
++provider and model inferred from the key and the provider's model list.
++"""
++
++from __future__ import annotations
++
++import argparse
++import getpass
++import json
++import os
++import sys
++from pathlib import Path
++from typing import Any, Dict, Optional, Tuple
++
++from . import providers as _providers
++
++
++def hermes_home() -> Path:
++    try:
++        from hermes_constants import get_hermes_home  # type: ignore
++
++        return Path(get_hermes_home())
++    except Exception:
++        home = os.environ.get("HERMES_HOME")
++        return Path(home) if home else Path.home() / ".hermes"
++
++
++def owner_file() -> Path:
++    return hermes_home() / "plugin-data" / "quickstart" / "owner.json"
++
++
++def save_owner(phone: str, provider: str, model: str) -> None:
++    path = owner_file()
++    path.parent.mkdir(parents=True, exist_ok=True)
++    path.write_text(
++        json.dumps({"phone": phone, "provider": provider, "model": model}, indent=2) + "\n",
++        encoding="utf-8",
++    )
++    try:
++        os.chmod(path, 0o600)
++    except OSError:
++        pass
++
++
++def read_owner() -> Dict[str, Any]:
++    try:
++        return json.loads(owner_file().read_text(encoding="utf-8"))
++    except Exception:
++        return {}
++
++
++# -- writing through Hermes -------------------------------------------------
++
++
++def save_key(env_var: str, key: str) -> Tuple[bool, str]:
++    """Put the key in .env with owner-only permissions, via Hermes's own writer."""
++    try:
++        from hermes_cli.config import save_env_value_secure  # type: ignore
++
++        result = save_env_value_secure(env_var, key)
++        return True, str(result.get("path") or ".env")
++    except Exception:
++        pass
++    try:
++        from hermes_cli.config import save_env_value  # type: ignore
++
++        save_env_value(env_var, key)
++        return True, ".env"
++    except Exception as err:  # noqa: BLE001
++        return False, f"{type(err).__name__}: {err}"
++
++
++def save_model(model: str, provider_id: str, base_url: str = "", api_mode: str = "") -> Tuple[bool, str]:
++    """Persist provider + model the way ``hermes model`` does, not by hand-writing YAML."""
++    try:
++        from hermes_cli.model_setup_flows_common import _persist_model  # type: ignore
++
++        _persist_model(model, provider_id, base_url=base_url or None, api_mode=api_mode or None)
++        return True, "config.yaml"
++    except Exception as err:  # noqa: BLE001
++        return False, f"{type(err).__name__}: {err}"
++
++
++def provider_known(provider_id: str) -> bool:
++    """Whether Hermes itself knows this provider id (so the model we write will resolve)."""
++    try:
++        from hermes_cli.auth import PROVIDER_REGISTRY  # type: ignore
++
++        return provider_id in PROVIDER_REGISTRY
++    except Exception:
++        return True  # cannot check: do not block the person on our own import
++
++
++# -- prompts ----------------------------------------------------------------
++
++
++def _ask(prompt: str) -> str:
++    try:
++        return input(prompt).strip()
++    except (EOFError, KeyboardInterrupt):
++        print("")
++        raise SystemExit(1)
++
++
++def _ask_secret(prompt: str) -> str:
++    try:
++        return getpass.getpass(prompt).strip()
++    except (EOFError, KeyboardInterrupt):
++        print("")
++        raise SystemExit(1)
++
++
++def _print_free_options() -> None:
++    usable = _providers.usable()
++    print("Free keys, no card:")
++    for provider in usable:
++        if "no card" in provider.free_hint:
++            print(f"  {provider.label:<18} {provider.free_hint}")
++    print("Paid keys work too, if you already have one:")
++    for provider in usable:
++        if "no card" not in provider.free_hint:
++            print(f"  {provider.label:<18} {provider.cost_note}")
++    skipped = [p for p in _providers.PROVIDERS if p not in usable]
++    if skipped:
++        print("Not a built-in provider here (add it with: hermes model -> custom): "
++              + ", ".join(p.label for p in skipped))
++    print("")
++
++
++def _choose_key(args: argparse.Namespace) -> Tuple[str, _providers.Provider]:
++    key = (args.key or "").strip()
++    if not key:
++        if args.non_interactive:
++            print("--key is required with --non-interactive", file=sys.stderr)
++            raise SystemExit(2)
++        _print_free_options()
++        print("Paste your model API key. It is stored in ~/.hermes/.env, readable only by you.")
++        key = _ask_secret("key: ")
++    provider = _providers.provider_by_id(args.provider) if args.provider else _providers.detect(key)
++    if provider is None:
++        named = ", ".join(p.id for p in _providers.PROVIDERS)
++        print(
++            "That key's shape does not match a provider I know (" + named + ").\n"
++            "Pass --provider <id> if you are sure, or get a key from one of the links above.",
++            file=sys.stderr,
++        )
++        raise SystemExit(2)
++    return key, provider
++
++
++def _check_key(provider: _providers.Provider, key: str, interactive: bool) -> Tuple[bool, str, list]:
++    ok, message, models = _providers.probe(provider, key)
++    if ok:
++        print(f"  {provider.label}: {message}.")
++        return True, message, models
++    print(f"  {provider.label}: {message}.")
++    if provider.free_hint:
++        print(f"  {provider.free_hint}")
++    if not interactive:
++        return False, message, []
++    again = _ask("Try another key? [y/N]: ").lower().startswith("y")
++    if not again:
++        return False, message, []
++    return _check_key(provider, _ask_secret("key: "), interactive)
++
++
++# -- the flow ---------------------------------------------------------------
++
++
++def run(args: argparse.Namespace) -> int:
++    print("quickstart: a model key, a phone number, done.")
++    print("It does not create an account anywhere and it never asks for a card.\n")
++
++    key, provider = _choose_key(args)
++    if not _providers.known_here(provider):
++        names = ", ".join(p.label for p in _providers.usable())
++        print(
++            f"Hermes does not list '{provider.id}' as a provider here, so a model written for it "
++            f"would not resolve.\nSupported here: {names}.\nFor another provider: hermes model -> custom.",
++            file=sys.stderr,
++        )
++        return 2
++
++    if args.dry_run:
++        print(f"would check {provider.label} with one request, then save {provider.env_var}")
++    ok, message, models = _check_key(provider, key, interactive=not args.non_interactive)
++    if not ok:
++        print("\nNothing was saved. Fix the key and run again.", file=sys.stderr)
++        return 1
++
++    model = (args.model or "").strip() or _providers.pick_model(provider, models) or ""
++    if not model:
++        if args.non_interactive:
++            print("--model is required when the provider returns no model list", file=sys.stderr)
++            return 2
++        model = _ask("model id: ")
++    print(f"  model: {model}")
++
++    phone_raw = (args.phone or "").strip()
++    if not phone_raw:
++        if args.non_interactive:
++            print("--phone is required with --non-interactive", file=sys.stderr)
++            return 2
++        print("\nYour phone number, with country code. It is how the agent knows it is you.")
++        phone_raw = _ask("phone: ")
++    phone_ok, phone = _providers.plain_phone(phone_raw)
++    if not phone_ok:
++        print(f"  {phone}", file=sys.stderr)
++        return 2
++    print(f"  phone: {phone}")
++
++    if args.dry_run:
++        print("\nWould write:")
++        print(f"  .env            {provider.env_var}=<your key>")
++        print(f"  config.yaml     model={model} provider={provider.id}")
++        print(f"  owner.json      phone={phone}")
++        return 0
++
++    wrote_key, key_where = save_key(provider.env_var, key)
++    if not wrote_key:
++        print(f"Could not save the key: {key_where}", file=sys.stderr)
++        return 1
++    wrote_model, model_where = save_model(model, provider.id, provider.base_url, provider.api_mode)
++    if not wrote_model:
++        print(f"Could not save the model: {model_where}", file=sys.stderr)
++        print("The key is saved. Finish with: hermes model", file=sys.stderr)
++        return 1
++    save_owner(phone, provider.id, model)
++
++    print(f"\nSaved: key in {key_where}, model in {model_where}, owner in {owner_file()}")
++    print("\nNext:")
++    print("  1. start the agent:      hermes gateway install   (or: hermes gateway run)")
++    print(f"  2. from {phone}, message the bot once and approve the pairing request")
++    print("  3. check it is healthy:  hermes job-ledger doctor")
++    print("\nNo account was created and no card was used.")
++    return 0
++
++
++def register_cli(parser: argparse.ArgumentParser) -> None:
++    parser.add_argument("--key", default="", help="Model API key (omit to be prompted, hidden input)")
++    parser.add_argument("--phone", default="", help="Owner phone number with country code, e.g. +12025550143")
++    parser.add_argument("--provider", default="", help="Provider id, when the key's shape is ambiguous")
++    parser.add_argument("--model", default="", help="Model id (default: the provider's own first match)")
++    parser.add_argument("--non-interactive", action="store_true", help="No prompts; fails instead of asking")
++    parser.add_argument("--dry-run", action="store_true", help="Check the key, write nothing")
++    parser.set_defaults(func=dispatch)
++
++
++def dispatch(args: argparse.Namespace) -> int:
++    return run(args)
++
++
++__all__ = ["register_cli", "dispatch", "run"]
+diff --git a/plugins/quickstart/plugin.yaml b/plugins/quickstart/plugin.yaml
+new file mode 100644
+index 0000000..61bb694
+--- /dev/null
++++ b/plugins/quickstart/plugin.yaml
+@@ -0,0 +1,7 @@
++name: quickstart
++version: "0.1.0"
++description: "One screen to a working agent: paste a model key, type your phone number, done. The key is checked with one real call before it is saved, the free options are named before the prompt, nothing asks for a card, and no account is created by the agent."
++author: "Aurotrone contributors — MIT"
++requires_hermes: ">=0.19"
++provides_tools: []
++provides_hooks: []
+diff --git a/plugins/quickstart/providers.py b/plugins/quickstart/providers.py
+new file mode 100644
+index 0000000..a7bd547
+--- /dev/null
++++ b/plugins/quickstart/providers.py
+@@ -0,0 +1,260 @@
++"""Provider knowledge for quickstart: which key is which, is it alive, and what is free.
++
++One table, five providers, each with the probe that proves a key works and a plain statement
++of what it costs. Nothing here writes config; the CLI does that through Hermes's own helpers.
++
++Rules this file keeps:
++
++- A key is identified by its shape, then confirmed by a real call. Nothing is trusted because
++  it looks right.
++- A provider that needs credit says so, with the free alternative named in the same line.
++  No card is ever asked for here.
++- Nothing creates an account. Every hint points at the provider's own key page, which the
++  person opens themselves.
++"""
++
++from __future__ import annotations
++
++import json
++import urllib.error
++import urllib.parse
++import urllib.request
++from dataclasses import dataclass, field
++from typing import Any, Dict, List, Optional, Tuple
++
++TIMEOUT_SECONDS = 12
++_USER_AGENT = "hermes-quickstart/1.0"
++
++
++@dataclass(frozen=True)
++class Provider:
++    id: str                      # Hermes provider id, checked against PROVIDER_REGISTRY at runtime
++    label: str
++    env_var: str                 # where the key goes in .env
++    prefixes: Tuple[str, ...]    # key shapes, most specific first
++    probe_url: str               # one GET that proves the key
++    probe_headers: Tuple[Tuple[str, str], ...] = ()
++    probe_query: str = ""        # appended as ?key=... when the API takes the key in the URL
++    models_path: Tuple[str, ...] = ()   # where model ids live in the probe response
++    free_hint: str = ""
++    cost_note: str = ""
++    base_url: str = ""
++    api_mode: str = ""
++    prefer_model: Tuple[str, ...] = field(default_factory=tuple)  # substrings, in order
++
++
++PROVIDERS: Tuple[Provider, ...] = (
++    Provider(
++        id="openrouter",
++        label="OpenRouter",
++        env_var="OPENROUTER_API_KEY",
++        prefixes=("sk-or-",),
++        probe_url="https://openrouter.ai/api/v1/key",
++        probe_headers=(("Authorization", "Bearer {key}"),),
++        models_path=(),
++        free_hint="free models exist; get a key at https://openrouter.ai/keys (no card for the free ones)",
++        cost_note="free models cost nothing; paid models need credit on the account",
++        base_url="https://openrouter.ai/api/v1",
++        api_mode="chat_completions",
++        prefer_model=(":free",),
++    ),
++    Provider(
++        id="gemini",
++        label="Google AI Studio",
++        env_var="GEMINI_API_KEY",
++        prefixes=("AIza",),
++        probe_url="https://generativelanguage.googleapis.com/v1beta/models",
++        probe_query="key",
++        models_path=("models",),
++        free_hint="free tier, no card: https://aistudio.google.com/apikey",
++        cost_note="free tier covers ordinary use; heavy use hits a rate limit, not a bill",
++        prefer_model=("flash",),
++    ),
++    Provider(
++        id="groq",
++        label="Groq",
++        env_var="GROQ_API_KEY",
++        prefixes=("gsk_",),
++        probe_url="https://api.groq.com/openai/v1/models",
++        probe_headers=(("Authorization", "Bearer {key}"),),
++        models_path=("data",),
++        free_hint="free tier, no card: https://console.groq.com/keys",
++        cost_note="free tier with rate limits; no card needed to start",
++        base_url="https://api.groq.com/openai/v1",
++        api_mode="chat_completions",
++        prefer_model=("llama", "qwen", "mixtral"),
++    ),
++    Provider(
++        id="nvidia",
++        label="NVIDIA NIM",
++        env_var="NVIDIA_API_KEY",
++        prefixes=("nvapi-",),
++        probe_url="https://integrate.api.nvidia.com/v1/models",
++        probe_headers=(("Authorization", "Bearer {key}"),),
++        models_path=("data",),
++        free_hint="free developer credits, no card: https://build.nvidia.com",
++        cost_note="free credits to start; a card is needed after they run out",
++        base_url="https://integrate.api.nvidia.com/v1",
++        api_mode="chat_completions",
++        prefer_model=("llama", "qwen"),
++    ),
++    Provider(
++        id="huggingface",
++        label="Hugging Face",
++        env_var="HF_TOKEN",
++        prefixes=("hf_",),
++        probe_url="https://router.huggingface.co/v1/models",
++        probe_headers=(("Authorization", "Bearer {key}"),),
++        models_path=("data",),
++        free_hint="free tier, no card: https://huggingface.co/settings/tokens",
++        cost_note="free tier with monthly credits; no card to start",
++        base_url="https://router.huggingface.co/v1",
++        api_mode="chat_completions",
++        prefer_model=("qwen", "llama"),
++    ),
++    Provider(
++        id="anthropic",
++        label="Anthropic",
++        env_var="ANTHROPIC_API_KEY",
++        prefixes=("sk-ant-",),
++        probe_url="https://api.anthropic.com/v1/models",
++        probe_headers=(("x-api-key", "{key}"), ("anthropic-version", "2023-06-01")),
++        models_path=("data",),
++        free_hint="this one needs credit on the account; the free path is Google AI Studio or Groq",
++        cost_note="paid per token; a card is required on the account",
++        prefer_model=("sonnet", "haiku"),
++    ),
++    Provider(
++        id="openai-api",
++        label="OpenAI",
++        env_var="OPENAI_API_KEY",
++        prefixes=("sk-proj-", "sk-"),
++        probe_url="https://api.openai.com/v1/models",
++        probe_headers=(("Authorization", "Bearer {key}"),),
++        models_path=("data",),
++        free_hint="this one needs credit on the account; the free path is Google AI Studio or Groq",
++        cost_note="paid per token; a card is required on the account",
++        prefer_model=("gpt-4o-mini", "gpt-4o"),
++    ),
++)
++
++
++def detect(key: str) -> Optional[Provider]:
++    """The provider a key's shape points at, most specific prefix first."""
++    value = (key or "").strip()
++    if not value:
++        return None
++    for provider in PROVIDERS:
++        if any(value.startswith(prefix) for prefix in provider.prefixes):
++            return provider
++    return None
++
++
++def provider_by_id(provider_id: str) -> Optional[Provider]:
++    wanted = (provider_id or "").strip().lower()
++    for provider in PROVIDERS:
++        if provider.id == wanted:
++            return provider
++    return None
++
++
++def known_here(provider: "Provider") -> bool:
++    """Whether Hermes itself knows this provider id, so what we write will resolve.
++
++    OpenRouter is special-cased inside Hermes (it is not in PROVIDER_REGISTRY), so it counts
++    as known. When the registry cannot be imported we do not block the person on our own
++    import failing.
++    """
++    if provider.id == "openrouter":
++        return True
++    try:
++        from hermes_cli.auth import PROVIDER_REGISTRY  # type: ignore
++
++        return provider.id in PROVIDER_REGISTRY
++    except Exception:
++        return True
++
++
++def usable() -> List[Provider]:
++    return [p for p in PROVIDERS if known_here(p)]
++
++
++def free_options() -> List[Provider]:
++    return [p for p in usable() if "no card" in p.free_hint]
++
++
++def _request(provider: Provider, key: str) -> urllib.request.Request:
++    url = provider.probe_url
++    if provider.probe_query:
++        url = f"{url}?{provider.probe_query}={urllib.parse.quote(key)}"
++    headers = {"User-Agent": _USER_AGENT, "Accept": "application/json"}
++    for name, template in provider.probe_headers:
++        headers[name] = template.format(key=key)
++    return urllib.request.Request(url, headers=headers, method="GET")
++
++
++def _explain_http_error(code: int) -> str:
++    if code in (401, 403):
++        return "the key was rejected (wrong key, revoked, or not for this provider)"
++    if code == 429:
++        return "the key works but is rate limited right now"
++    if code == 402:
++        return "the key works but the account has no credit"
++    if code >= 500:
++        return f"the provider is having trouble ({code}); try again in a minute"
++    return f"the provider answered {code}"
++
++
++def probe(provider: Provider, key: str, opener: Any = None) -> Tuple[bool, str, List[str]]:
++    """(ok, plain-words message, model ids). Never raises; the message is what a person reads."""
++    opener = opener or urllib.request.urlopen
++    try:
++        with opener(_request(provider, key), timeout=TIMEOUT_SECONDS) as response:
++            raw = response.read(200_000).decode("utf-8", errors="replace")
++    except urllib.error.HTTPError as err:
++        return False, _explain_http_error(int(err.code)), []
++    except urllib.error.URLError as err:
++        return False, f"this machine could not reach {provider.label} ({err.reason})", []
++    except Exception as err:  # noqa: BLE001 - any transport problem is the same answer
++        return False, f"this machine could not reach {provider.label} ({type(err).__name__})", []
++    models: List[str] = []
++    try:
++        data = json.loads(raw)
++        node: Any = data
++        for part in provider.models_path:
++            node = node.get(part) if isinstance(node, dict) else None
++        if isinstance(node, list):
++            for item in node:
++                if isinstance(item, dict):
++                    ident = item.get("id") or item.get("name") or ""
++                    if isinstance(ident, str) and ident:
++                        models.append(ident.replace("models/", "", 1))
++    except Exception:
++        models = []
++    return True, "the key works", models
++
++
++def pick_model(provider: Provider, models: List[str]) -> Optional[str]:
++    """The first model whose id matches this provider's preference, else the first one offered."""
++    if not models:
++        return None
++    for needle in provider.prefer_model:
++        for model in models:
++            if needle in model:
++                return model
++    return models[0]
++
++
++def plain_phone(value: str) -> Tuple[bool, str]:
++    """A phone number we can recognise: + and 8 to 15 digits. Returns (ok, cleaned-or-reason)."""
++    cleaned = "".join(ch for ch in str(value or "").strip() if ch.isdigit() or ch == "+")
++    digits = cleaned.lstrip("+")
++    if not cleaned.startswith("+"):
++        return False, "start with + and the country code, e.g. +12025550143"
++    if not digits.isdigit() or not 8 <= len(digits) <= 15:
++        return False, "that does not look like a full number; use + and the country code"
++    return True, cleaned
++
++
++__all__ = ["Provider", "PROVIDERS", "detect", "provider_by_id", "free_options", "usable",
++           "known_here", "probe", "pick_model", "plain_phone"]
+diff --git a/tests/plugins/test_quickstart_plugin.py b/tests/plugins/test_quickstart_plugin.py
+new file mode 100644
+index 0000000..18a5b28
+--- /dev/null
++++ b/tests/plugins/test_quickstart_plugin.py
+@@ -0,0 +1,151 @@
++"""Tests for the quickstart plugin: key shapes, probing, free options, and the dry run."""
++
++from __future__ import annotations
++
++import importlib.util
++import sys
++import types
++import urllib.error
++from pathlib import Path
++
++import pytest
++
++REPO_ROOT = Path(__file__).resolve().parents[2]
++PLUGIN_DIR = REPO_ROOT / "plugins" / "quickstart"
++
++
++def _load_package():
++    name = "hermes_plugins.quickstart"
++    if name in sys.modules:
++        return sys.modules[name]
++    if "hermes_plugins" not in sys.modules:
++        namespace = types.ModuleType("hermes_plugins")
++        namespace.__path__ = []
++        sys.modules["hermes_plugins"] = namespace
++    spec = importlib.util.spec_from_file_location(
++        name, PLUGIN_DIR / "__init__.py", submodule_search_locations=[str(PLUGIN_DIR)]
++    )
++    module = importlib.util.module_from_spec(spec)
++    sys.modules[name] = module
++    spec.loader.exec_module(module)
++    return module
++
++
++@pytest.fixture()
++def quickstart(tmp_path, monkeypatch):
++    monkeypatch.setenv("HERMES_HOME", str(tmp_path / ".hermes"))
++    return _load_package()
++
++
++def _args(**kwargs):
++    base = {"key": "", "phone": "", "provider": "", "model": "",
++            "non_interactive": True, "dry_run": True}
++    base.update(kwargs)
++    return type("Args", (), base)()
++
++
++class _Response:
++    def __init__(self, body: bytes):
++        self._body = body
++
++    def read(self, _n=None):
++        return self._body
++
++    def __enter__(self):
++        return self
++
++    def __exit__(self, *exc):
++        return False
++
++
++@pytest.mark.parametrize(
++    "key,expected",
++    [
++        ("sk-or-v1-abc", "openrouter"),
++        ("AIzaSyABC", "gemini"),
++        ("gsk_abc", "groq"),
++        ("nvapi-abc", "nvidia"),
++        ("hf_abc", "huggingface"),
++        ("sk-ant-api03-x", "anthropic"),
++        ("sk-proj-xyz", "openai-api"),
++        ("hello", None),
++        ("", None),
++    ],
++)
++def test_key_shapes(quickstart, key, expected):
++    provider = quickstart.providers.detect(key)
++    assert (provider.id if provider else None) == expected
++
++
++@pytest.mark.parametrize(
++    "raw,ok,expected",
++    [
++        ("+12025550143", True, "+12025550143"),
++        ("+1 202 555 0143", True, "+12025550143"),
++        ("2025550143", False, None),
++        ("+12", False, None),
++    ],
++)
++def test_phone(quickstart, raw, ok, expected):
++    passed, value = quickstart.providers.plain_phone(raw)
++    assert passed is ok
++    if ok:
++        assert value == expected
++
++
++def test_probe_reads_model_ids(quickstart):
++    provider = quickstart.providers.provider_by_id("groq")
++    ok, message, models = quickstart.providers.probe(
++        provider, "gsk_x", opener=lambda req, timeout: _Response(b'{"data":[{"id":"llama-3.3-70b"}]}')
++    )
++    assert ok and models == ["llama-3.3-70b"]
++    gemini = quickstart.providers.provider_by_id("gemini")
++    ok, _message, models = quickstart.providers.probe(
++        gemini, "AIzaX", opener=lambda req, timeout: _Response(b'{"models":[{"name":"models/gemini-2.5-flash"}]}')
++    )
++    assert ok and models == ["gemini-2.5-flash"]
++
++
++def test_probe_explains_a_rejected_key(quickstart):
++    provider = quickstart.providers.provider_by_id("groq")
++
++    def rejected(req, timeout):
++        raise urllib.error.HTTPError("u", 401, "no", {}, None)
++
++    ok, message, models = quickstart.providers.probe(provider, "gsk_x", opener=rejected)
++    assert not ok and "rejected" in message and models == []
++
++
++def test_probe_explains_an_offline_box(quickstart):
++    provider = quickstart.providers.provider_by_id("groq")
++
++    def offline(req, timeout):
++        raise urllib.error.URLError("no route to host")
++
++    ok, message, _ = quickstart.providers.probe(provider, "gsk_x", opener=offline)
++    assert not ok and "could not reach" in message
++
++
++def test_model_preference_and_free_options(quickstart):
++    groq = quickstart.providers.provider_by_id("groq")
++    assert quickstart.providers.pick_model(groq, ["mixtral-8x7b", "llama-3.3-70b"]) == "llama-3.3-70b"
++    free = {p.id for p in quickstart.providers.free_options()}
++    assert "openrouter" in free
++
++
++def test_dry_run_writes_nothing(quickstart, monkeypatch):
++    monkeypatch.setattr(
++        quickstart.providers, "probe", lambda provider, key: (True, "the key works", ["llama-3.3-70b"])
++    )
++    code = quickstart.cli.run(_args(key="gsk_x", phone="+12025550143"))
++    assert code == 0
++    assert not quickstart.cli.owner_file().exists()
++
++
++def test_non_interactive_needs_a_key_and_a_phone(quickstart):
++    with pytest.raises(SystemExit) as missing_key:
++        quickstart.cli.run(_args(phone="+12025550143"))
++    assert missing_key.value.code == 2
++    with pytest.raises(SystemExit) as missing_phone:
++        quickstart.cli.run(_args(key="gsk_x"))
++    assert missing_phone.value.code == 2
+-- 
+2.34.1
+

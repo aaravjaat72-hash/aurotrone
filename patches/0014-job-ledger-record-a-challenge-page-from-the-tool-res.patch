@@ -1,0 +1,389 @@
+From 6f51c41d8d803603f43b2b894adae327f134e005 Mon Sep 17 00:00:00 2001
+From: Aurotrone contributors <aurotrone@example.invalid>
+Date: Fri, 11 Dec 2026 20:24:13 +0530
+Subject: [PATCH 14/17] job-ledger: record a challenge page from the tool
+ result itself
+
+The model noticing a wall is not the layer enforcing one. job_block and job_route only record a
+wall the model decided to report; a navigation that comes back with a Cloudflare interstitial
+used to leave no trace at all if the model simply described it.
+
+post_tool_call now inspects the result of a navigation, click, type or submit and, on a match,
+takes the same path: wall row against the host, job needs_owner, host refused for every later
+call. Reads, snapshots, screenshots and tab work are never inspected, because they cannot hit a
+wall.
+
+Precision rules, in walls.py: a page-blocking interstitial marker is enough on its own; a
+challenge widget needs a second signal from the same result, since a form can carry a recaptcha
+badge and still work; the word captcha on its own never counts, and neither does a page that
+merely mentions one. The matched marker is logged with the host and the tool, so a false wall can
+be traced and the marker narrowed rather than argued about. A challenge with no open job is
+logged and dropped: a wall with no job behind it could not be cleared.
+---
+ plugins/job-ledger/__init__.py         |  49 +++++++--
+ plugins/job-ledger/walls.py            | 125 +++++++++++++++++++++
+ tests/plugins/test_job_ledger_walls.py | 144 +++++++++++++++++++++++++
+ 3 files changed, 311 insertions(+), 7 deletions(-)
+ create mode 100644 plugins/job-ledger/walls.py
+ create mode 100644 tests/plugins/test_job_ledger_walls.py
+
+diff --git a/plugins/job-ledger/__init__.py b/plugins/job-ledger/__init__.py
+index 1546e8a..dd16af1 100644
+--- a/plugins/job-ledger/__init__.py
++++ b/plugins/job-ledger/__init__.py
+@@ -33,6 +33,7 @@ from typing import Any, Dict, Optional
+ from . import cli as _cli
+ from . import planner as _planner
+ from . import tools as _tools
++from . import walls as _walls
+ from .store import get_ledger
+ 
+ logger = logging.getLogger(__name__)
+@@ -87,22 +88,56 @@ def _on_post_tool_call(
+     tool_name: str = "", args: Any = None, result: Any = None,
+     session_id: str = "", conversation_id: str = "", **_: Any,
+ ) -> None:
+-    """Record the attempt against the open job. Observer only; never blocks a tool."""
++    """Record the attempt against the open job, and any challenge page the layer itself saw."""
+     if _disabled() or tool_name.startswith("job_"):
+         return
+     try:
+         conversation = _conversation_of(session_id, conversation_id)
+-        if not conversation:
++        ledger = get_ledger()
++        job = ledger.active_job(conversation) if conversation else None
++        if job is not None:
++            ok = not _looks_failed(result)
++            note = "" if ok else str(result)[:300]
++            ledger.record_attempt(job["job_id"], tool_name, ok, note)
++    except Exception:
++        logger.debug("job-ledger: post_tool_call record failed", exc_info=True)
++
++    _note_challenge(tool_name, args, result, session_id, conversation_id)
++
++
++def _note_challenge(
++    tool_name: str, args: Any, result: Any, session_id: str, conversation_id: str,
++) -> None:
++    """Record a challenge page the layer itself recognised, not one the model reported.
++
++    Only a navigation or a form submit is inspected, and only for the open job: a wall with no
++    job behind it could not be cleared, so it is logged and left alone.
++    """
++    try:
++        signal = _walls.detect(tool_name, result)
++        if not signal:
+             return
++        conversation = _conversation_of(session_id, conversation_id)
+         ledger = get_ledger()
+-        job = ledger.active_job(conversation)
++        job = ledger.active_job(conversation) if conversation else None
++        hosts = _planner.hosts_in(args)
++        host = hosts[0] if hosts else _planner.host_of(result)
+         if job is None:
++            logger.warning(
++                "job-ledger: challenge on %s during %s (%s); no open job to put it in front of",
++                host or "an unnamed host", tool_name, signal,
++            )
++            return
++        if job["status"] == "needs_owner" and ledger.wall_for(host):
+             return
+-        ok = not _looks_failed(result)
+-        note = "" if ok else str(result)[:300]
+-        ledger.record_attempt(job["job_id"], tool_name, ok, note)
++        detail = f"{tool_name} came back with a challenge page ({signal})"
++        ledger.escalate(job["job_id"], _planner.HUMAN_VERIFICATION, detail, host)
++        logger.warning(
++            "job-ledger: wall recorded for %s from %s (%s); job %s is needs_owner",
++            host or "an unnamed host", tool_name, signal, job["job_id"],
++        )
+     except Exception:
+-        logger.debug("job-ledger: post_tool_call record failed", exc_info=True)
++        logger.debug("job-ledger: challenge detection failed", exc_info=True)
+ 
+ 
+ def _on_pre_tool_call(
+diff --git a/plugins/job-ledger/walls.py b/plugins/job-ledger/walls.py
+new file mode 100644
+index 0000000..c7946f3
+--- /dev/null
++++ b/plugins/job-ledger/walls.py
+@@ -0,0 +1,125 @@
++"""Recognising a challenge page in the result of a navigation or a form submit.
++
++The model noticing a wall is not the same as the layer enforcing one. This module reads the
++result of a navigation, click, type or submit and answers whether the page was a challenge, and
++which marker said so, so the wall can be recorded even when the model never says the word.
++
++Precision beats recall here. A false wall costs the owner one page; a missed wall can cost him an
++account. So the rules are narrow on purpose:
++
++- Only a navigation or form action is inspected. Reading a page is not a wall.
++- A page-blocking interstitial marker is enough on its own.
++- A challenge widget on its own is not: a form can carry a recaptcha badge and still work, so a
++  widget needs a second signal from the same result.
++- The word "captcha" by itself never counts, and neither does a page that merely mentions one.
++"""
++
++from __future__ import annotations
++
++import re
++from typing import Any, Optional, Tuple
++
++# Tools whose result is a page the agent just navigated to or submitted. Reads, snapshots,
++# screenshots and tab management are deliberately absent: they cannot hit a wall.
++_NAVIGATION_WORDS = (
++    "navigate", "goto", "go_to", "open", "click", "type", "press", "submit", "fill",
++    "select", "check", "hover",
++)
++_NOT_NAVIGATION_WORDS = (
++    "snapshot", "screenshot", "read", "get_text", "get_html", "text", "wait", "close",
++    "tab", "console", "network", "download", "pdf",
++)
++
++# A page that is only a challenge. One hit is enough.
++INTERSTITIAL: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
++    ("cloudflare interstitial", (
++        "cf-chl", "challenge-platform", "cf_chl_opt", "checking your browser before accessing",
++        "just a moment...", "attention required! | cloudflare",
++        "enable javascript and cookies to continue",
++    )),
++    ("human check page", (
++        "verify you are human", "please verify you are a human", "are you a robot",
++        "complete the security check", "confirm you are human", "human verification",
++    )),
++    ("perimeterx", ("px-captcha", "access to this page has been denied")),
++    ("datadome", ("geo.captcha-delivery.com", "datadome captcha")),
++    ("arkose", ("arkoselabs", "funcaptcha", "press and hold")),
++    ("unusual traffic", (
++        "unusual traffic from your computer network", "our systems have detected unusual traffic",
++        "automated queries", "automated requests",
++    )),
++    ("turnstile challenge", ("cf-turnstile", "challenge-running", "challenge-stage")),
++)
++
++# A challenge widget embedded in a page. Not enough alone.
++WIDGET_MARKERS = (
++    "g-recaptcha", "recaptcha/api2/anchor", "recaptcha/enterprise", "hcaptcha.com/1/api.js",
++    "h-captcha", "cf-turnstile", "turnstile.render", "arkose", "funcaptcha", "i'm not a robot",
++    "not a robot",
++)
++
++# What has to sit beside a widget marker for it to mean "this submit was blocked".
++WIDGET_CONTEXT = (
++    "submit", "verify", "robot", "human", "continue", "sign in", "log in", "challenge",
++    "blocked", "denied",
++)
++
++_SPACE = re.compile(r"\s+")
++MAX_INSPECT_CHARS = 400_000
++
++
++def inspects(tool_name: str) -> bool:
++    """Whether this tool's result is a page the agent navigated to or submitted."""
++    name = (tool_name or "").strip().lower()
++    if not name:
++        return False
++    if not name.startswith(("browser_", "browser-", "playwright_", "page_")):
++        return False
++    if any(word in name for word in _NOT_NAVIGATION_WORDS):
++        return False
++    return any(word in name for word in _NAVIGATION_WORDS)
++
++
++def _text_of(result: Any) -> str:
++    if isinstance(result, str):
++        return result[:MAX_INSPECT_CHARS]
++    if isinstance(result, bytes):
++        return result[:MAX_INSPECT_CHARS].decode("utf-8", "replace")
++    if isinstance(result, dict):
++        parts = []
++        for value in result.values():
++            if isinstance(value, str):
++                parts.append(value)
++            elif isinstance(value, (list, tuple)):
++                parts.extend(str(item) for item in value if isinstance(item, str))
++        return "\n".join(parts)[:MAX_INSPECT_CHARS]
++    return str(result or "")[:MAX_INSPECT_CHARS]
++
++
++def detect(tool_name: str, result: Any) -> Optional[str]:
++    """The matched marker, in a form a person can read, or None when this was not a challenge.
++
++    The returned string names the signal and the text that matched, so a false wall can be traced
++    in the log and the marker narrowed instead of argued about.
++    """
++    if not inspects(tool_name):
++        return None
++    text = _SPACE.sub(" ", _text_of(result)).lower()
++    if not text.strip():
++        return None
++    # Our own guard messages mention challenges; never treat one as a fresh wall.
++    if "job-ledger stopped this call" in text:
++        return None
++    for label, needles in INTERSTITIAL:
++        for needle in needles:
++            if needle in text:
++                return f"{label}: {needle!r}"
++    widget = next((marker for marker in WIDGET_MARKERS if marker in text), None)
++    if widget:
++        context = next((word for word in WIDGET_CONTEXT if word in text), None)
++        if context:
++            return f"challenge widget on a form: {widget!r} with {context!r}"
++    return None
++
++
++__all__ = ["detect", "inspects", "INTERSTITIAL", "WIDGET_MARKERS", "WIDGET_CONTEXT"]
+diff --git a/tests/plugins/test_job_ledger_walls.py b/tests/plugins/test_job_ledger_walls.py
+new file mode 100644
+index 0000000..c60469d
+--- /dev/null
++++ b/tests/plugins/test_job_ledger_walls.py
+@@ -0,0 +1,144 @@
++"""Tests for recognising a challenge page in a navigation result, and for what it records."""
++
++from __future__ import annotations
++
++import importlib.util
++import json
++import sys
++import types
++from pathlib import Path
++
++import pytest
++
++REPO_ROOT = Path(__file__).resolve().parents[2]
++PLUGIN_DIR = REPO_ROOT / "plugins" / "job-ledger"
++
++CLOUDFLARE = (
++    "<html><head><title>Just a moment...</title></head><body>"
++    "<div id='cf-chl-widget'>Checking your browser before accessing the site.</div>"
++    "</body></html>"
++)
++
++
++def _load_package():
++    name = "hermes_plugins.job_ledger"
++    if name in sys.modules:
++        return sys.modules[name]
++    if "hermes_plugins" not in sys.modules:
++        namespace = types.ModuleType("hermes_plugins")
++        namespace.__path__ = []
++        sys.modules["hermes_plugins"] = namespace
++    spec = importlib.util.spec_from_file_location(
++        name, PLUGIN_DIR / "__init__.py", submodule_search_locations=[str(PLUGIN_DIR)]
++    )
++    module = importlib.util.module_from_spec(spec)
++    sys.modules[name] = module
++    spec.loader.exec_module(module)
++    return module
++
++
++@pytest.fixture()
++def plugin(tmp_path, monkeypatch):
++    monkeypatch.setenv("HERMES_HOME", str(tmp_path / ".hermes"))
++    module = _load_package()
++    module.store.reset_ledger()
++    yield module
++    module.store.reset_ledger()
++
++
++@pytest.fixture()
++def ledger(plugin):
++    return plugin.store.get_ledger()
++
++
++def test_only_navigation_and_form_actions_are_inspected(plugin):
++    walls = plugin.walls
++    assert walls.inspects("browser_navigate")
++    assert walls.inspects("browser_click")
++    assert walls.inspects("browser_type")
++    assert walls.inspects("browser_submit")
++    assert not walls.inspects("browser_snapshot")
++    assert not walls.inspects("browser_screenshot")
++    assert not walls.inspects("browser_get_html")
++    assert not walls.inspects("web_fetch")
++    assert not walls.inspects("job_open")
++
++
++def test_an_interstitial_is_enough_on_its_own(plugin):
++    assert "cloudflare" in (plugin.walls.detect("browser_navigate", CLOUDFLARE) or "")
++    assert plugin.walls.detect("browser_navigate", "<h1>Verify you are human</h1>")
++    assert plugin.walls.detect("browser_click", "Please press and hold to confirm")
++
++
++def test_mentioning_a_captcha_is_not_a_wall(plugin):
++    article = (
++        "How captchas work: a captcha is a test. This article explains recaptcha and hcaptcha, "
++        "and why sites use them. Captcha, captcha, captcha."
++    )
++    assert plugin.walls.detect("browser_navigate", article) is None
++
++
++def test_a_widget_without_context_is_not_a_wall(plugin):
++    contact_form = "<form><div class='g-recaptcha' data-sitekey='x'></div><button>Send</button></form>"
++    assert plugin.walls.detect("browser_navigate", contact_form) is None
++
++
++def test_a_widget_on_a_submit_is_a_wall(plugin):
++    blocked = "<form><div class='g-recaptcha'></div><p>Verify you are human to continue</p></form>"
++    assert plugin.walls.detect("browser_submit", blocked)
++
++
++def test_our_own_guard_message_is_never_a_new_wall(plugin):
++    message = "job-ledger stopped this call: the page showed a human verification wall"
++    assert plugin.walls.detect("browser_navigate", message) is None
++
++
++def _open(ledger, conversation="conv-w"):
++    return ledger.open_job(conversation, "Book a slot", "A booked slot", ["open the site", "book"])
++
++
++def test_a_challenge_result_records_the_wall_and_stops_the_host(plugin, ledger, caplog):
++    job = _open(ledger)
++    with caplog.at_level("WARNING"):
++        plugin._on_post_tool_call(
++            tool_name="browser_navigate",
++            args={"url": "https://book.example.com/slot"},
++            result=CLOUDFLARE,
++            conversation_id="conv-w",
++        )
++    wall = ledger.wall_for("book.example.com")
++    assert wall is not None and wall["category"] == "human_verification", wall
++    assert "cloudflare" in wall["detail"]
++    assert ledger.snapshot(job["job_id"])["status"] == "needs_owner"
++    assert any("wall recorded" in record.getMessage() for record in caplog.records)
++
++    stopped = plugin._on_pre_tool_call(
++        tool_name="browser_navigate",
++        args={"url": "https://book.example.com/slot"},
++        conversation_id="conv-w",
++    )
++    assert stopped and stopped["action"] == "block", stopped
++
++
++def test_a_read_result_does_not_record_a_wall(plugin, ledger):
++    job = _open(ledger, conversation="conv-read")
++    plugin._on_post_tool_call(
++        tool_name="browser_snapshot",
++        args={"url": "https://book.example.com/slot"},
++        result=CLOUDFLARE,
++        conversation_id="conv-read",
++    )
++    assert ledger.wall_for("book.example.com") is None
++    assert ledger.snapshot(job["job_id"])["status"] == "open"
++
++
++def test_a_challenge_with_no_open_job_is_logged_and_dropped(plugin, ledger, caplog):
++    with caplog.at_level("WARNING"):
++        plugin._on_post_tool_call(
++            tool_name="browser_navigate",
++            args={"url": "https://nowhere.example.com/"},
++            result=CLOUDFLARE,
++            conversation_id="conv-nojob",
++        )
++    assert ledger.wall_for("nowhere.example.com") is None
++    assert any("no open job" in record.getMessage() for record in caplog.records)
+-- 
+2.34.1
+

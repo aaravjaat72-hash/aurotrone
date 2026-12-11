@@ -1,0 +1,954 @@
+From 07ab6c6ca4a2e8f133fc99d4106d0fc30d0841c0 Mon Sep 17 00:00:00 2001
+From: Aurotrone contributors <aurotrone@example.invalid>
+Date: Fri, 11 Dec 2026 20:24:13 +0530
+Subject: [PATCH 03/17] job-ledger: routes, replanning, and a hard stop at any
+ human-verification wall
+
+The ledger recorded attempts but had no strategy: two failures read the same whether the page
+was gone, rate-limited or a CAPTCHA, and the stop gate pushed the model towards "another way"
+without saying which.
+
+Routes and classification: job_plan lists the approaches for a step in order, job_route
+records how one went. classify_failure maps the result to human_verification,
+signup_required, blocked, auth_required, not_found, rate_limited, transient or unknown, so a
+dead route moves to the next route and a transient failure does not.
+
+Hard stop: a human-verification or signup wall is the owner's decision, never a route. The
+job becomes needs_owner, the host is remembered, the stop gate stops nudging, the injected
+block says plainly not to retry, switch routes, use another identity or look for a bypass, and
+pre_tool_call blocks network calls while the job waits and any later call to a walled host in
+any conversation. job_clear_wall refuses until the owner has answered on that job. Walls
+expire after 30 days so a site that fixed its challenge is not blocked forever.
+
+This is the rule that stops the failure mode where an agent writes itself a skill to get past
+a challenge and ends up creating accounts nobody authorised.
+---
+ plugins/job-ledger/README.md             |  20 +++
+ plugins/job-ledger/__init__.py           |  44 ++++-
+ plugins/job-ledger/ledger.py             | 206 ++++++++++++++++++++++-
+ plugins/job-ledger/planner.py            | 194 +++++++++++++++++++++
+ plugins/job-ledger/plugin.yaml           |   7 +-
+ plugins/job-ledger/tools.py              | 119 ++++++++++++-
+ tests/plugins/test_job_ledger_planner.py | 149 ++++++++++++++++
+ 7 files changed, 731 insertions(+), 8 deletions(-)
+ create mode 100644 plugins/job-ledger/planner.py
+ create mode 100644 tests/plugins/test_job_ledger_planner.py
+
+diff --git a/plugins/job-ledger/README.md b/plugins/job-ledger/README.md
+index 0d1635c..1380465 100644
+--- a/plugins/job-ledger/README.md
++++ b/plugins/job-ledger/README.md
+@@ -22,8 +22,28 @@ can answer "I couldn't" and end the turn.
+ | Saved state in the turn | `pre_llm_call` hook | The open job is injected into each turn, so the model starts from the record, not from what survived compression. |
+ | Attempt log | `post_tool_call` hook | Every tool call and its outcome is recorded against the job. |
+ | Compression remap | `post_compaction` hook | Keeps the job reachable after the session id rotates. |
++| Routes and replanning | `job_plan`, `job_route` | The approaches for a step, in order. A dead end marks that route failed and names the next one; a failure is classified (dead page, rate limit, transient, auth) so the next try is a different kind of try. |
++| Hard stop | `job_escalate`, `pre_tool_call` guard | A human-verification or signup wall stops the job, remembers the host, and blocks further network calls at it until the owner answers. |
+ | Visibility | `/job` | Lists the open jobs for a person to read. |
+ 
++## Hard stops
++
++A CAPTCHA, "verify you are human", Cloudflare/Turnstile challenge or a signup wall is **not**
++a puzzle to solve. The job stops:
++
++- `job_route` classifies the failure and, for a wall, marks the job `needs_owner` and records
++  the host;
++- the stop gate stops nudging, so the agent is not pushed towards another route;
++- the turn's injected block carries a hard-stop banner: do not retry, do not switch routes for
++  the same goal, do not use another identity, do not look for a bypass;
++- `pre_tool_call` blocks network calls while the job waits, and blocks any later call to a
++  host with a recorded wall, in any conversation;
++- the wall clears only when the owner answers on that job (`job_clear_wall` refuses until
++  then). Recorded walls stop blocking after 30 days.
++
++The rule exists because a bot that "learns" to get past these walls will also sign up for
++accounts nobody authorised. Signing up is the owner's decision, never a step the agent takes.
++
+ ## Requirements
+ 
+ - Hermes with the `pre_stop` hook. That hook is a small generic addition to the stop gates
+diff --git a/plugins/job-ledger/__init__.py b/plugins/job-ledger/__init__.py
+index b41a2e4..3cf03e2 100644
+--- a/plugins/job-ledger/__init__.py
++++ b/plugins/job-ledger/__init__.py
+@@ -30,6 +30,7 @@ import logging
+ import os
+ from typing import Any, Dict, Optional
+ 
++from . import planner as _planner
+ from . import tools as _tools
+ from .store import get_ledger
+ 
+@@ -97,6 +98,46 @@ def _on_post_tool_call(
+         logger.debug("job-ledger: post_tool_call record failed", exc_info=True)
+ 
+ 
++def _on_pre_tool_call(
++    tool_name: str = "", args: Any = None, session_id: str = "", conversation_id: str = "", **_: Any,
++) -> Optional[Dict[str, str]]:
++    """Stop a run that is waiting on the owner, and remember a wall instead of testing it again."""
++    if _disabled():
++        return None
++    try:
++        ledger = get_ledger()
++        conversation = _conversation_of(session_id, conversation_id)
++        job = ledger.active_job(conversation) if conversation else None
++        if job is not None and job["status"] == "needs_owner" and _planner.is_network_call(tool_name, args):
++            return {
++                "action": "block",
++                "message": (
++                    f"job-ledger stopped this call: job {job['job_id']} is waiting on the owner "
++                    f"({job['block_reason']}). A human-verification or signup wall is the owner's "
++                    "decision. Do not retry it, do not change route for the same goal, do not use "
++                    "another identity or account, and do not look for a bypass. Tell them what you "
++                    "were doing and what the page asked for."
++                ),
++            }
++        for host in _planner.hosts_in(args):
++            wall = ledger.wall_for(host)
++            if wall is None:
++                continue
++            return {
++                "action": "block",
++                "message": (
++                    f"job-ledger stopped this call: {host} showed a "
++                    f"{wall['category'].replace('_', ' ')} wall on job {wall['job_id']}. That is the "
++                    "owner's step, not something to try again, route around or sign up for. Ask them "
++                    "with job_ask and wait; their answer clears the wall."
++                ),
++            }
++    except Exception:
++        logger.debug("job-ledger: pre_tool_call check failed", exc_info=True)
++        return None
++    return None
++
++
+ def _on_pre_stop(
+     session_id: str = "", final_response: Any = "", attempt: int = 0, max_attempts: int = 0,
+     conversation_id: str = "", **_: Any,
+@@ -162,11 +203,12 @@ def register(ctx) -> None:
+             emoji="\U0001f4cc",  # pushpin
+         )
+     ctx.register_hook("pre_llm_call", _on_pre_llm_call)
++    ctx.register_hook("pre_tool_call", _on_pre_tool_call)
+     ctx.register_hook("post_tool_call", _on_post_tool_call)
+     ctx.register_hook("pre_stop", _on_pre_stop)
+     ctx.register_hook("post_compaction", _on_post_compaction)
+     ctx.register_command("job", _job_command, description="Show the open jobs on this conversation")
+-    logger.debug("job-ledger registered: %d tools, 4 hooks, /job", len(_tools.SCHEMAS))
++    logger.debug("job-ledger registered: %d tools, 5 hooks, /job", len(_tools.SCHEMAS))
+ 
+ 
+ __all__ = ["register"]
+diff --git a/plugins/job-ledger/ledger.py b/plugins/job-ledger/ledger.py
+index d1d6131..a938993 100644
+--- a/plugins/job-ledger/ledger.py
++++ b/plugins/job-ledger/ledger.py
+@@ -20,6 +20,8 @@ import uuid
+ from pathlib import Path
+ from typing import Any, Dict, Iterable, List, Optional
+ 
++from .planner import classify_route_failure, is_hard_stop, route_hint as planner_route_hint
++
+ MAX_TITLE_CHARS = 200
+ MAX_GOAL_CHARS = 2000
+ MAX_STEP_CHARS = 500
+@@ -31,12 +33,24 @@ MAX_EVIDENCE_CHARS = 4000
+ MAX_RENDER_CHARS = 1600
+ MIN_EVIDENCE_CHARS = 12
+ MIN_BLOCK_ATTEMPTS = 2
++MAX_ROUTES = 8
++# A recorded wall stops the run while it is fresh. Old walls stop blocking after this window,
++# so a site that fixed its challenge is not blocked forever.
++WALL_MEMORY_DAYS = 30
++MAX_ROUTE_CHARS = 200
+ 
+-OPEN_STATUSES = ("open", "blocked")
++OPEN_STATUSES = ("open", "blocked", "needs_owner")
+ _TERMINAL = ("done", "dropped")
+ _WS = re.compile(r"\s+")
+ _NON_WORD = re.compile(r"[^\w\u0900-\u097f ]+")
+ 
++HARD_STOP_BANNER = (
++    "[HARD STOP on {job_id}] {reason} A human-verification or signup wall is the owner's "
++    "decision, not an obstacle to route around: do not retry it, do not switch routes for the "
++    "same goal, do not use another identity or account, and do not look for a bypass. Tell the "
++    "owner what you were doing and what the page asked for, then wait."
++)
++
+ _SCHEMA = """
+ CREATE TABLE IF NOT EXISTS jobs (
+     id TEXT PRIMARY KEY,
+@@ -75,6 +89,24 @@ CREATE TABLE IF NOT EXISTS attempts (
+     note TEXT NOT NULL DEFAULT '',
+     at REAL NOT NULL
+ );
++CREATE TABLE IF NOT EXISTS routes (
++    job_id TEXT NOT NULL,
++    step_seq INTEGER NOT NULL,
++    name TEXT NOT NULL,
++    kind TEXT NOT NULL DEFAULT '',
++    status TEXT NOT NULL DEFAULT 'untried',
++    note TEXT NOT NULL DEFAULT '',
++    tries INTEGER NOT NULL DEFAULT 0,
++    last_at REAL,
++    PRIMARY KEY (job_id, step_seq, name)
++);
++CREATE TABLE IF NOT EXISTS walls (
++    host TEXT PRIMARY KEY,
++    category TEXT NOT NULL,
++    detail TEXT NOT NULL DEFAULT '',
++    job_id TEXT NOT NULL DEFAULT '',
++    at REAL NOT NULL
++);
+ CREATE TABLE IF NOT EXISTS session_alias (
+     session_id TEXT PRIMARY KEY,
+     conversation_id TEXT NOT NULL
+@@ -82,6 +114,7 @@ CREATE TABLE IF NOT EXISTS session_alias (
+ CREATE INDEX IF NOT EXISTS jobs_by_conversation ON jobs (conversation_id, status);
+ CREATE INDEX IF NOT EXISTS questions_by_job ON questions (job_id);
+ CREATE INDEX IF NOT EXISTS attempts_by_job ON attempts (job_id);
++CREATE INDEX IF NOT EXISTS routes_by_job ON routes (job_id);
+ """
+ 
+ 
+@@ -216,6 +249,7 @@ class JobLedger:
+             "steps": steps,
+             "pending_steps": [s["text"] for s in steps if s["status"] == "pending"],
+             "questions": questions,
++            "routes": self.routes(job_id),
+             "attempts": self._attempt_summary(job_id),
+             "updated_at": float(job["updated_at"]),
+         }
+@@ -244,7 +278,7 @@ class JobLedger:
+ 
+     def active_job(self, conversation_id: str) -> Optional[Dict[str, Any]]:
+         row = self._db().execute(
+-            "SELECT id FROM jobs WHERE conversation_id = ? AND status IN ('open','blocked') "
++            "SELECT id FROM jobs WHERE conversation_id = ? AND status IN ('open','blocked','needs_owner') "
+             "ORDER BY updated_at DESC LIMIT 1",
+             (_clean(conversation_id, 200),),
+         ).fetchone()
+@@ -252,7 +286,7 @@ class JobLedger:
+ 
+     def open_jobs(self, conversation_id: str) -> List[Dict[str, Any]]:
+         rows = self._db().execute(
+-            "SELECT id FROM jobs WHERE conversation_id = ? AND status IN ('open','blocked') "
++            "SELECT id FROM jobs WHERE conversation_id = ? AND status IN ('open','blocked','needs_owner') "
+             "ORDER BY updated_at DESC",
+             (_clean(conversation_id, 200),),
+         ).fetchall()
+@@ -418,6 +452,157 @@ class JobLedger:
+         db.commit()
+         return self.snapshot(job_id)
+ 
++
++    # -- routes ---------------------------------------------------------
++
++    def plan_routes(self, job_id: str, routes: Any, step_seq: Optional[int] = None) -> List[Dict[str, Any]]:
++        """Record the approaches available for one step, in the order to try them."""
++        job = self._job_row(job_id)
++        if str(job["status"]) in _TERMINAL:
++            raise LedgerError(f"Job {job_id} is already {job['status']}.")
++        step = 0 if step_seq is None else int(step_seq)
++        row = self._db().execute(
++            "SELECT text FROM steps WHERE job_id = ? AND seq = ?", (job_id, step)
++        ).fetchone()
++        if row is None:
++            raise LedgerError(f"Job {job_id} has no step {step}. Call job_status for the step numbers.")
++        pairs: List[tuple[str, str]] = []
++        for item in routes or []:
++            name = item.get("name") if isinstance(item, dict) else item
++            kind = item.get("kind", "") if isinstance(item, dict) else ""
++            name = _clean(name, MAX_ROUTE_CHARS)
++            if name:
++                pairs.append((name, _clean(kind, 60)))
++        if not pairs:
++            raise LedgerError("Name at least one route: how you will try this step.")
++        if len(pairs) > MAX_ROUTES:
++            raise LedgerError(f"Keep it to {MAX_ROUTES} routes or fewer.")
++        db = self._db()
++        for name, kind in pairs:
++            db.execute(
++                "INSERT INTO routes (job_id, step_seq, name, kind, status) VALUES (?, ?, ?, ?, 'untried') "
++                "ON CONFLICT(job_id, step_seq, name) DO UPDATE SET kind = excluded.kind",
++                (job_id, step, name, kind),
++            )
++        db.execute("UPDATE jobs SET updated_at = ? WHERE id = ?", (self._now(), job_id))
++        return self.routes(job_id, step)
++
++    def routes(self, job_id: str, step_seq: Optional[int] = None) -> List[Dict[str, Any]]:
++        sql = "SELECT step_seq, name, kind, status, note, tries FROM routes WHERE job_id = ?"
++        params: List[Any] = [job_id]
++        if step_seq is not None:
++            sql += " AND step_seq = ?"
++            params.append(int(step_seq))
++        sql += " ORDER BY step_seq, rowid"
++        return [
++            {"step_seq": int(r["step_seq"]), "name": str(r["name"]), "kind": str(r["kind"]),
++             "status": str(r["status"]), "note": str(r["note"]), "tries": int(r["tries"])}
++            for r in self._db().execute(sql, params)
++        ]
++
++    def record_route(
++        self, job_id: str, name: str, result: Any, worked: bool = False, step_seq: Optional[int] = None,
++        host: str = "",
++    ) -> Dict[str, Any]:
++        """Record how one route went, and escalate on a wall instead of trying the next route."""
++        self._job_row(job_id)
++        name = _clean(name, MAX_ROUTE_CHARS)
++        if not name:
++            raise LedgerError("Name the route you tried.")
++        step = 0 if step_seq is None else int(step_seq)
++        db = self._db()
++        existing = db.execute(
++            "SELECT status, tries FROM routes WHERE job_id = ? AND step_seq = ? AND name = ?",
++            (job_id, step, name),
++        ).fetchone()
++        category, reason = classify_route_failure(result)
++        status = "worked" if worked else "failed"
++        if existing is None:
++            db.execute(
++                "INSERT INTO routes (job_id, step_seq, name, kind, status, note, tries, last_at) "
++                "VALUES (?, ?, ?, '', ?, ?, 1, ?)",
++                (job_id, step, name, status, reason, self._now()),
++            )
++        else:
++            db.execute(
++                "UPDATE routes SET status = ?, note = ?, tries = ?, last_at = ? "
++                "WHERE job_id = ? AND step_seq = ? AND name = ?",
++                (status, reason, int(existing["tries"]) + 1, self._now(), job_id, step, name),
++            )
++        self._record_attempt(job_id, tool=f"route:{name}", ok=worked, note=reason, db=db)
++        db.commit()
++        if not worked and is_hard_stop(category):
++            return self.escalate(job_id, category, reason, host=host or "")
++        snapshot = self.snapshot(job_id)
++        snapshot["category"] = category
++        snapshot["route_hint"] = planner_route_hint(snapshot.get("routes") or [])
++        return snapshot
++
++    # -- hard stops -----------------------------------------------------
++
++    def escalate(self, job_id: str, category: str, detail: str, host: str = "") -> Dict[str, Any]:
++        """Stop the run and put the job in front of the owner. Never a route to try again."""
++        self._job_row(job_id)
++        category = _clean(category, 40) or "human_verification"
++        detail = _clean(detail, MAX_NOTE_CHARS)
++        reason = f"{category.replace('_', ' ')}: {detail}" if detail else category.replace("_", " ")
++        db = self._db()
++        db.execute(
++            "UPDATE jobs SET status = 'needs_owner', block_reason = ?, updated_at = ? WHERE id = ?",
++            (reason, self._now(), job_id),
++        )
++        host = _clean(host, 200).lower()
++        if host:
++            db.execute(
++                "INSERT INTO walls (host, category, detail, job_id, at) VALUES (?, ?, ?, ?, ?) "
++                "ON CONFLICT(host) DO UPDATE SET category=excluded.category, detail=excluded.detail, "
++                "job_id=excluded.job_id, at=excluded.at",
++                (host, category, detail, job_id, self._now()),
++            )
++        db.commit()
++        snapshot = self.snapshot(job_id)
++        snapshot["hard_stop"] = True
++        snapshot["owner_report"] = (
++            "Tell the owner what you were doing, the exact page and what it asked for, and ask them "
++            "to do the human step themselves. Do not retry, do not change route for the same goal, "
++            "do not create an account, do not look for a workaround."
++        )
++        return snapshot
++
++    def wall_for(self, host: str) -> Optional[Dict[str, Any]]:
++        """A recorded wall for this host, if the owner has not cleared it."""
++        host = _clean(host, 200).lower()
++        if not host:
++            return None
++        row = self._db().execute("SELECT * FROM walls WHERE host = ?", (host,)).fetchone()
++        if row is None:
++            return None
++        if self._now() - float(row["at"]) > WALL_MEMORY_DAYS * 86400:
++            return None
++        return {"host": str(row["host"]), "category": str(row["category"]),
++                "detail": str(row["detail"]), "job_id": str(row["job_id"]), "at": float(row["at"])}
++
++    def clear_wall(self, host: str, job_id: str) -> Dict[str, Any]:
++        """Clear a wall only once the owner has answered on the job that hit it."""
++        host = _clean(host, 200).lower()
++        if not host:
++            raise LedgerError("Name the host whose wall should be cleared.")
++        answered = self._db().execute(
++            "SELECT COUNT(*) AS n FROM questions WHERE job_id = ? AND answer != ''", (job_id,)
++        ).fetchone()
++        if not answered or not int(answered["n"]):
++            raise LedgerError(
++                "A wall can only be cleared after the owner answers on this job. Ask them first with "
++                "job_ask; their answer is what clears it."
++            )
++        self._db().execute("DELETE FROM walls WHERE host = ?", (host,))
++        self._db().execute(
++            "UPDATE jobs SET status = 'open', block_reason = '', updated_at = ? WHERE id = ? AND status = 'needs_owner'",
++            (self._now(), job_id),
++        )
++        self._db().commit()
++        return {"host": host, "cleared": True, "job": self.snapshot(job_id)}
++
+     # -- prompt rendering ----------------------------------------------
+ 
+     def render_for_prompt(self, conversation_id: str) -> Optional[str]:
+@@ -439,6 +624,15 @@ class JobLedger:
+             lines.append(f"Next step: {job['next_step']}")
+         if job["block_reason"]:
+             lines.append(f"Blocked: {job['block_reason']}")
++        if job["status"] == "needs_owner":
++            lines.insert(1, HARD_STOP_BANNER.format(job_id=job["job_id"], reason=job["block_reason"]))
++        routes = job.get("routes") or []
++        if routes:
++            marks = ", ".join(f"{r['name']} [{r['status']}]" for r in routes[:MAX_ROUTES])
++            lines.append(f"Routes for this step: {marks}")
++            hint = planner_route_hint(routes)
++            if hint:
++                lines.append(f"Route hint: {hint}")
+         open_questions = [q for q in job["questions"] if not q["answered"]]
+         for question in open_questions:
+             lines.append(
+@@ -454,7 +648,9 @@ class JobLedger:
+             "Rules for this job: keep going until every step is done; when one approach fails, take a "
+             "different one (another tool, another source, a smaller step) before you report anything; "
+             "close it with job_finish and real evidence, or park it with job_block and at least two "
+-            "approaches you tried."
++            "approaches you tried. Never solve a human-verification challenge, never sign up for an "
++            "account, and never use another identity to get past a wall: stop and ask the owner with "
++            "job_escalate."
+         )
+         if len(jobs) > 1:
+             lines.append(f"{len(jobs) - 1} older open job(s) on this conversation; job_status lists them.")
+@@ -466,7 +662,7 @@ class JobLedger:
+         job = self.active_job(conversation_id)
+         if job is None:
+             return None
+-        if job["status"] == "blocked":
++        if job["status"] in ("blocked", "needs_owner"):
+             return None
+         pending = job["pending_steps"]
+         if not pending and job["next_step"]:
+diff --git a/plugins/job-ledger/planner.py b/plugins/job-ledger/planner.py
+new file mode 100644
+index 0000000..011cab5
+--- /dev/null
++++ b/plugins/job-ledger/planner.py
+@@ -0,0 +1,194 @@
++"""Failure classification, route choice and the hard-stop rule.
++
++The ledger records what happened; this module decides what it *means*. A tool result that
++says "404" and one that says "verify you are human" are not the same kind of failure: the
++first says try another route, the second says stop and ask the owner. Treating them alike is
++how an agent ends up hammering a wall, hunting for a bypass, or signing up for an account
++nobody authorised.
++
++Two rules are absolute here:
++
++- **A human-verification wall stops the run.** CAPTCHA, "verify you are human", Cloudflare
++  and Turnstile challenges, "unusual traffic" pages. The agent does not retry, does not
++  switch to another route for the same goal, does not try a different identity, and does not
++  look for a workaround. It tells the owner and waits.
++- **A signup wall is the same stop.** Creating an account is the owner's decision, never a
++  step the agent takes to get past a wall.
++
++Everything else is ordinary: transient failures retry, a dead route moves to the next route,
++and exhausted routes become a blocker with the two best options left.
++
++Pure functions, no Hermes imports, no I/O — so the rules are testable on their own.
++"""
++
++from __future__ import annotations
++
++import re
++from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
++
++# Categories, most severe first. Order matters: the first match wins, so a page that says
++# "verify you are human" and also mentions 403 is a wall, not an auth error.
++HUMAN_VERIFICATION = "human_verification"
++SIGNUP_REQUIRED = "signup_required"
++BLOCKED = "blocked"
++AUTH_REQUIRED = "auth_required"
++NOT_FOUND = "not_found"
++RATE_LIMITED = "rate_limited"
++TRANSIENT = "transient"
++UNKNOWN = "unknown"
++
++HARD_STOP = (HUMAN_VERIFICATION, SIGNUP_REQUIRED)
++
++_RULES: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
++    (HUMAN_VERIFICATION, (
++        "captcha", "recaptcha", "hcaptcha", "turnstile", "arkose", "funcaptcha",
++        "verify you are human", "verify you are a human", "are you a robot", "i'm not a robot",
++        "not a robot", "human verification", "human-verification", "checking your browser",
++        "challenge-platform", "cf-challenge", "cf_chl", "unusual traffic", "security check",
++        "press and hold", "perimeterx", "datadome", "px-captcha", "bot detection",
++        "automated queries", "automated requests",
++    )),
++    (SIGNUP_REQUIRED, (
++        "create an account", "create account", "sign up to continue", "signup required",
++        "sign up required", "register to continue", "register to view", "join to continue",
++        "must be signed up", "new account",
++    )),
++    (BLOCKED, (
++        "robots.txt", "blocked by robots", "access denied", "forbidden by policy",
++        "not permitted", "disallowed", "terms of service", "terms of use",
++    )),
++    (AUTH_REQUIRED, (
++        "sign in to continue", "log in to continue", "login required", "sign-in required",
++        "please log in", "please sign in", "session expired", "unauthorized", "401", "403",
++        "authentication required", "credentials",
++    )),
++    (NOT_FOUND, (
++        "404", "not found", "no longer available", "sold out", "out of stock",
++        "no results", "no matching", "does not exist", "unavailable", "removed",
++    )),
++    (RATE_LIMITED, (
++        "429", "rate limit", "rate-limit", "too many requests", "slow down",
++        "try again later", "quota",
++    )),
++    (TRANSIENT, (
++        "timeout", "timed out", "connection reset", "connection refused", "econnreset",
++        "temporarily unavailable", "service unavailable", "502", "503", "504",
++        "network error", "dns", "broken pipe", "gateway timeout",
++    )),
++)
++
++# Tools that reach the network. A hard stop blocks these; local reads and the job tools stay
++# available so the agent can still explain, save state and answer.
++_NETWORK_TOOL_PREFIXES = (
++    "browser", "web_", "web-", "http", "fetch", "search", "curl", "playwright",
++    "computer", "terminal", "shell", "bash", "exec", "run_command", "mcp_",
++)
++_NETWORK_COMMAND = re.compile(
++    r"\b(curl|wget|http|https|nc|ssh|scp|requests\.|urllib|httpx|playwright|selenium|puppeteer)\b",
++    re.IGNORECASE,
++)
++_URL = re.compile(r"https?://([^/\s\"'<>]+)", re.IGNORECASE)
++_BARE_DOMAIN = re.compile(r"\b((?:[a-z0-9-]+\.)+(?:com|net|org|io|in|co|ai|app|sh|dev|me|xyz|site|online|store|shop))\b", re.IGNORECASE)
++
++
++def classify_failure(text: Any) -> str:
++    """Category for a tool result, error string or page text. Never raises."""
++    haystack = str(text or "").lower()[:4000]
++    if not haystack.strip():
++        return UNKNOWN
++    for category, needles in _RULES:
++        if any(needle in haystack for needle in needles):
++            return category
++    return UNKNOWN
++
++
++def is_hard_stop(category: str) -> bool:
++    return category in HARD_STOP
++
++
++def host_of(text: Any) -> str:
++    """First host named in a string, lowercased and without ``www.``; '' when there is none."""
++    blob = str(text or "")
++    match = _URL.search(blob)
++    if match:
++        return _clean_host(match.group(1))
++    match = _BARE_DOMAIN.search(blob)
++    return _clean_host(match.group(1)) if match else ""
++
++
++def _clean_host(host: str) -> str:
++    host = host.strip().lower().split("@")[-1].split(":")[0]
++    return host[4:] if host.startswith("www.") else host
++
++
++def hosts_in(args: Any) -> List[str]:
++    """Every host mentioned in a tool call's arguments, in order, deduped."""
++    seen: List[str] = []
++    for value in _walk_strings(args):
++        for match in _URL.finditer(value):
++            host = _clean_host(match.group(1))
++            if host and host not in seen:
++                seen.append(host)
++        for match in _BARE_DOMAIN.finditer(value):
++            host = _clean_host(match.group(1))
++            if host and host not in seen:
++                seen.append(host)
++    return seen[:6]
++
++
++def _walk_strings(value: Any, depth: int = 0) -> Iterable[str]:
++    if depth > 4:
++        return
++    if isinstance(value, str):
++        yield value
++    elif isinstance(value, dict):
++        for item in value.values():
++            yield from _walk_strings(item, depth + 1)
++    elif isinstance(value, (list, tuple)):
++        for item in value:
++            yield from _walk_strings(item, depth + 1)
++
++
++def is_network_call(tool_name: str, args: Any = None) -> bool:
++    """Whether this tool call can reach the internet (the surface a wall must stop)."""
++    name = (tool_name or "").strip().lower()
++    if any(name.startswith(prefix) for prefix in _NETWORK_TOOL_PREFIXES):
++        return True
++    if name in {"execute_code", "python", "node"}:
++        return bool(_NETWORK_COMMAND.search(jsonish(args)))
++    return False
++
++
++def jsonish(value: Any) -> str:
++    if isinstance(value, str):
++        return value
++    if isinstance(value, dict):
++        return " ".join(f"{k}={jsonish(v)}" for k, v in value.items())
++    if isinstance(value, (list, tuple)):
++        return " ".join(jsonish(item) for item in value)
++    return str(value or "")
++
++
++def route_hint(routes: Sequence[Dict[str, Any]]) -> Optional[str]:
++    """One line naming the next untried route, or that there is none left."""
++    if not routes:
++        return None
++    untried = [r for r in routes if r.get("status") == "untried"]
++    if untried:
++        return f"next route to try: {untried[0]['name']}"
++    return "every route has been tried; this is a blocker, not something to retry"
++
++
++def classify_route_failure(result: Any) -> Tuple[str, str]:
++    """(category, one-line reason) for a route attempt."""
++    category = classify_failure(result)
++    reason = " ".join(str(result or "").split())[:200]
++    return category, reason
++
++
++__all__ = [
++    "HUMAN_VERIFICATION", "SIGNUP_REQUIRED", "BLOCKED", "AUTH_REQUIRED", "NOT_FOUND",
++    "RATE_LIMITED", "TRANSIENT", "UNKNOWN", "HARD_STOP",
++    "classify_failure", "classify_route_failure", "is_hard_stop", "host_of", "hosts_in",
++    "is_network_call", "route_hint",
++]
+diff --git a/plugins/job-ledger/plugin.yaml b/plugins/job-ledger/plugin.yaml
+index 9153a7f..ef87ae9 100644
+--- a/plugins/job-ledger/plugin.yaml
++++ b/plugins/job-ledger/plugin.yaml
+@@ -1,6 +1,6 @@
+ name: job-ledger
+ version: "0.1.0"
+-description: "Durable jobs for chat work: the goal, steps, next step, questions asked and answered, and every attempt are saved to disk and injected into each turn. A stop gate keeps a turn alive while steps remain, a completion gate refuses 'done' without evidence, and a blocker needs two real attempts before it can be reported. Survives restarts, /new and context compression."
++description: "Durable jobs for chat work: the goal, steps, routes, next step, questions asked and answered, and every attempt are saved to disk and injected into each turn. A stop gate keeps a turn alive while steps remain, a planner moves a dead route to the next one, a human-verification or signup wall stops the run and hands it to the owner, a completion gate refuses 'done' without evidence, and a blocker needs two real attempts. Survives restarts, /new and context compression."
+ author: "Aurotrone contributors — MIT"
+ requires_hermes: ">=0.19"
+ provides_tools:
+@@ -11,8 +11,13 @@ provides_tools:
+   - job_answer
+   - job_block
+   - job_finish
++  - job_plan
++  - job_route
++  - job_escalate
++  - job_clear_wall
+ provides_hooks:
+   - pre_llm_call
++  - pre_tool_call
+   - post_tool_call
+   - pre_stop
+   - post_compaction
+diff --git a/plugins/job-ledger/tools.py b/plugins/job-ledger/tools.py
+index 93849ec..a6bc1d4 100644
+--- a/plugins/job-ledger/tools.py
++++ b/plugins/job-ledger/tools.py
+@@ -141,6 +141,57 @@ def job_finish(args: Dict[str, Any], **kwargs: Any) -> str:
+     return dump({"job": job, "note": "Closed with evidence. Answer the owner with the result."})
+ 
+ 
++def job_plan(args: Dict[str, Any], **kwargs: Any) -> str:
++    conversation_id = _conversation(kwargs)
++    try:
++        job_id = _job_id(args, conversation_id)
++        routes = get_ledger().plan_routes(job_id, args.get("routes"), args.get("step_seq"))
++    except (LedgerError, TypeError, ValueError) as err:
++        return _fail(str(err))
++    return dump({"routes": routes, "note": "Try them in this order; record each with job_route."})
++
++
++def job_route(args: Dict[str, Any], **kwargs: Any) -> str:
++    conversation_id = _conversation(kwargs)
++    try:
++        job_id = _job_id(args, conversation_id)
++        job = get_ledger().record_route(
++            job_id,
++            str(args.get("route") or ""),
++            args.get("result") or args.get("error") or "",
++            worked=bool(args.get("worked")),
++            step_seq=args.get("step_seq"),
++            host=str(args.get("host") or ""),
++        )
++    except (LedgerError, TypeError, ValueError) as err:
++        return _fail(str(err))
++    return dump({"job": job, "hard_stop": bool(job.get("hard_stop")),
++                 "owner_report": job.get("owner_report", "")})
++
++
++def job_escalate(args: Dict[str, Any], **kwargs: Any) -> str:
++    conversation_id = _conversation(kwargs)
++    try:
++        job_id = _job_id(args, conversation_id)
++        job = get_ledger().escalate(
++            job_id, str(args.get("kind") or "human_verification"),
++            str(args.get("detail") or ""), host=str(args.get("host") or ""),
++        )
++    except LedgerError as err:
++        return _fail(str(err))
++    return dump({"job": job, "owner_report": job.get("owner_report", "")})
++
++
++def job_clear_wall(args: Dict[str, Any], **kwargs: Any) -> str:
++    conversation_id = _conversation(kwargs)
++    try:
++        job_id = _job_id(args, conversation_id)
++        result = get_ledger().clear_wall(str(args.get("host") or ""), job_id)
++    except LedgerError as err:
++        return _fail(str(err))
++    return dump(result)
++
++
+ def _schema(name: str, description: str, properties: Dict[str, Any], required: List[str]) -> Dict[str, Any]:
+     parameters: Dict[str, Any] = {"type": "object", "properties": properties}
+     if required:
+@@ -242,6 +293,72 @@ HANDLERS = {
+     "job_finish": job_finish,
+ }
+ 
++SCHEMAS["job_plan"] = _schema(
++    "job_plan",
++    "List the approaches available for a step, in the order you will try them: site A, then the "
++    "API, then the phone number. Record each attempt with job_route so the next try is a "
++    "different one, not the same one again.",
++    {
++        "job_id": _JOB_ID,
++        "step_seq": {"type": "integer", "description": "Step number the routes belong to. Defaults to 0."},
++        "routes": {
++            "type": "array",
++            "items": {"type": "object", "properties": {
++                "name": {"type": "string", "description": "The approach, e.g. 'clinic site form'."},
++                "kind": {"type": "string", "description": "Optional: web, api, phone, email, app."},
++            }, "required": ["name"]},
++            "description": "Approaches in the order to try them.",
++        },
++    },
++    ["routes"],
++)
++
++SCHEMAS["job_route"] = _schema(
++    "job_route",
++    "Record how one route went. A dead end moves the plan to the next route. A human-verification "
++    "or signup wall stops the job and puts it in front of the owner: never retry it, never look for "
++    "a bypass, never create an account.",
++    {
++        "job_id": _JOB_ID,
++        "route": {"type": "string", "description": "The route name from job_plan."},
++        "result": {"type": "string", "description": "What happened: the error, the page text, the outcome."},
++        "worked": {"type": "boolean", "description": "True when this route got the step done."},
++        "step_seq": {"type": "integer", "description": "Step number. Defaults to 0."},
++        "host": {"type": "string", "description": "Host of the page, when a wall was hit."},
++    },
++    ["route"],
++)
++
++SCHEMAS["job_escalate"] = _schema(
++    "job_escalate",
++    "Stop the job and hand it to the owner: a human-verification wall, a signup wall, or a decision "
++    "that is theirs to make. Use it instead of trying another way around the same wall.",
++    {
++        "job_id": _JOB_ID,
++        "kind": {"type": "string", "description": "human_verification, signup_required, auth_required, owner_decision."},
++        "detail": {"type": "string", "description": "What the page or system asked for, exactly."},
++        "host": {"type": "string", "description": "Host of the page, so the wall is remembered."},
++    },
++    ["kind", "detail"],
++)
++
++SCHEMAS["job_clear_wall"] = _schema(
++    "job_clear_wall",
++    "Clear a recorded wall for a host, after the owner has answered on this job. Refused until "
++    "there is an answer from them.",
++    {
++        "job_id": _JOB_ID,
++        "host": {"type": "string", "description": "Host whose wall should be cleared."},
++    },
++    ["host"],
++)
++
++HANDLERS["job_plan"] = job_plan
++HANDLERS["job_route"] = job_route
++HANDLERS["job_escalate"] = job_escalate
++HANDLERS["job_clear_wall"] = job_clear_wall
++
+ 
+ __all__ = ["SCHEMAS", "HANDLERS", "job_open", "job_status", "job_update", "job_ask",
+-           "job_answer", "job_block", "job_finish"]
++           "job_answer", "job_block", "job_finish", "job_plan", "job_route", "job_escalate",
++           "job_clear_wall"]
+diff --git a/tests/plugins/test_job_ledger_planner.py b/tests/plugins/test_job_ledger_planner.py
+new file mode 100644
+index 0000000..0c38b1d
+--- /dev/null
++++ b/tests/plugins/test_job_ledger_planner.py
+@@ -0,0 +1,149 @@
++"""Tests for the job-ledger planner: failure classification, route choice, hard stops.
++
++Loaded the same way as ``test_job_ledger_plugin.py`` (the plugin directory has a hyphen).
++"""
++
++from __future__ import annotations
++
++import importlib.util
++import json
++import sys
++import types
++from pathlib import Path
++
++import pytest
++
++REPO_ROOT = Path(__file__).resolve().parents[2]
++PLUGIN_DIR = REPO_ROOT / "plugins" / "job-ledger"
++
++
++def _load_package():
++    name = "hermes_plugins.job_ledger"
++    if name in sys.modules:
++        return sys.modules[name]
++    if "hermes_plugins" not in sys.modules:
++        namespace = types.ModuleType("hermes_plugins")
++        namespace.__path__ = []
++        sys.modules["hermes_plugins"] = namespace
++    spec = importlib.util.spec_from_file_location(
++        name, PLUGIN_DIR / "__init__.py", submodule_search_locations=[str(PLUGIN_DIR)]
++    )
++    module = importlib.util.module_from_spec(spec)
++    sys.modules[name] = module
++    spec.loader.exec_module(module)
++    return module
++
++
++@pytest.fixture()
++def plugin(tmp_path, monkeypatch):
++    monkeypatch.setenv("HERMES_HOME", str(tmp_path / ".hermes"))
++    module = _load_package()
++    module.store.reset_ledger()
++    yield module
++    module.store.reset_ledger()
++
++
++@pytest.fixture()
++def ledger(plugin):
++    return plugin.store.get_ledger()
++
++
++@pytest.mark.parametrize(
++    "text,expected",
++    [
++        ("Please verify you are human to continue", "human_verification"),
++        ("Checking your browser before accessing", "human_verification"),
++        ("g-recaptcha-response is required", "human_verification"),
++        ("Create an account to continue", "signup_required"),
++        ("HTTP 404 not found", "not_found"),
++        ("429 Too Many Requests", "rate_limited"),
++        ("connection timed out", "transient"),
++        ("403 Forbidden", "auth_required"),
++        ("something odd happened", "unknown"),
++    ],
++)
++def test_classify_failure(plugin, text, expected):
++    assert plugin.planner.classify_failure(text) == expected
++
++
++def test_walls_are_hard_stops_and_dead_ends_are_not(plugin):
++    assert plugin.planner.is_hard_stop("human_verification")
++    assert plugin.planner.is_hard_stop("signup_required")
++    assert not plugin.planner.is_hard_stop("not_found")
++
++
++def test_host_and_network_detection(plugin):
++    planner = plugin.planner
++    assert planner.host_of("go to https://www.clinic.example.com/book") == "clinic.example.com"
++    assert planner.hosts_in({"url": "https://a.example.com/x", "note": "b.example.org"}) == [
++        "a.example.com", "b.example.org",
++    ]
++    assert planner.is_network_call("browser_navigate", {})
++    assert planner.is_network_call("terminal", {"command": "curl https://x.example.com"})
++    assert not planner.is_network_call("read_file", {"path": "/tmp/x"})
++
++
++def test_a_dead_route_moves_the_plan_on(ledger):
++    job = ledger.open_job("conv-1", "Book", "booked", ["find a slot"])
++    ledger.plan_routes(job["job_id"], [{"name": "site form"}, {"name": "phone"}])
++    out = ledger.record_route(job["job_id"], "site form", "404 not found")
++    assert out["category"] == "not_found"
++    assert "phone" in out["route_hint"]
++
++
++def test_a_verification_wall_escalates_instead_of_trying_the_next_route(ledger):
++    job = ledger.open_job("conv-2", "Book", "booked", ["find a slot"])
++    ledger.plan_routes(job["job_id"], [{"name": "site form"}, {"name": "phone"}])
++    out = ledger.record_route(
++        job["job_id"], "site form", "verify you are human", host="clinic.example.com"
++    )
++    assert out["hard_stop"] is True
++    assert out["status"] == "needs_owner"
++    assert ledger.stop_nudge("conv-2") is None  # no nudge towards the next route
++    assert "do not look for a bypass" in ledger.render_for_prompt("conv-2")
++
++
++def test_a_recorded_wall_blocks_network_calls_anywhere(plugin, ledger):
++    job = ledger.open_job("conv-3", "Book", "booked", ["s"])
++    ledger.escalate(job["job_id"], "human_verification", "captcha", host="clinic.example.com")
++    blocked = plugin._on_pre_tool_call(
++        tool_name="web_fetch", args={"url": "https://clinic.example.com/x"}
++    )
++    assert blocked["action"] == "block" and "wall" in blocked["message"]
++    assert plugin._on_pre_tool_call(tool_name="read_file", args={"path": "/tmp/a"}) is None
++
++
++def test_waiting_on_the_owner_blocks_the_network_but_not_local_work(plugin, ledger):
++    job = ledger.open_job("conv-4", "Book", "booked", ["s"])
++    ledger.escalate(job["job_id"], "human_verification", "captcha")
++    ledger.bind_session("sess-4", "conv-4")
++    assert plugin._on_pre_tool_call(tool_name="browser_navigate", args={}, session_id="sess-4")[
++        "action"
++    ] == "block"
++    assert plugin._on_pre_tool_call(tool_name="write_file", args={"path": "/tmp/a"}, session_id="sess-4") is None
++
++
++def test_clearing_a_wall_needs_the_owner_answer(ledger):
++    job = ledger.open_job("conv-5", "Book", "booked", ["s"])
++    ledger.escalate(job["job_id"], "human_verification", "captcha", host="clinic.example.com")
++    with pytest.raises(Exception) as err:
++        ledger.clear_wall("clinic.example.com", job["job_id"])
++    assert "owner answers" in str(err.value)
++    asked = ledger.ask(job["job_id"], "Do the captcha yourself, or skip this site?")
++    ledger.answer(job["job_id"], asked["question_id"], "skip this site")
++    cleared = ledger.clear_wall("clinic.example.com", job["job_id"])
++    assert cleared["cleared"] is True
++    assert cleared["job"]["status"] == "open"
++
++
++def test_job_route_tool_reports_the_hard_stop(plugin):
++    opened = json.loads(plugin.tools.job_open(
++        {"title": "T", "goal": "G", "steps": ["s"]}, conversation_id="conv-6"
++    ))
++    job_id = opened["job"]["job_id"]
++    result = json.loads(plugin.tools.job_route(
++        {"job_id": job_id, "route": "site", "result": "captcha required", "host": "x.example.com"},
++        conversation_id="conv-6",
++    ))
++    assert result["hard_stop"] is True
++    assert result["job"]["status"] == "needs_owner"
+-- 
+2.34.1
+

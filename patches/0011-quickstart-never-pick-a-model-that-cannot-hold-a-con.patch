@@ -1,0 +1,127 @@
+From fc494e0854876e261e941790f2a2ea29d34eb985 Mon Sep 17 00:00:00 2001
+From: Aurotrone contributors <aurotrone@example.invalid>
+Date: Fri, 11 Dec 2026 20:24:13 +0530
+Subject: [PATCH 11/17] quickstart: never pick a model that cannot hold a
+ conversation
+
+NVIDIA offers guard, nemoguard, embed and rerank ids beside its chat models.
+The preference match on 'llama' picked llama-3.1-nemoguard-8b-topic-control, a
+safety classifier, so the saved config answered nothing.
+
+Guard, embed, rerank, classifier, moderation and reward-model ids are now
+skipped before any preference match, an instruct or chat id wins the fallback,
+and pick_model returns None when nothing usable is offered so the caller asks
+instead of writing a dead config. The non-interactive phone check now exits 2
+the same way the key check does, and its test stubs the probe instead of
+depending on what a provider says about a fake key.
+---
+ plugins/quickstart/cli.py               |  2 +-
+ plugins/quickstart/providers.py         | 31 +++++++++++++++++++++----
+ tests/plugins/test_quickstart_plugin.py | 24 ++++++++++++++++++-
+ 3 files changed, 50 insertions(+), 7 deletions(-)
+
+diff --git a/plugins/quickstart/cli.py b/plugins/quickstart/cli.py
+index 051e920..be9d413 100644
+--- a/plugins/quickstart/cli.py
++++ b/plugins/quickstart/cli.py
+@@ -207,7 +207,7 @@ def run(args: argparse.Namespace) -> int:
+     if not phone_raw:
+         if args.non_interactive:
+             print("--phone is required with --non-interactive", file=sys.stderr)
+-            return 2
++            raise SystemExit(2)
+         print("\nYour phone number, with country code. It is how the agent knows it is you.")
+         phone_raw = _ask("phone: ")
+     phone_ok, phone = _providers.plain_phone(phone_raw)
+diff --git a/plugins/quickstart/providers.py b/plugins/quickstart/providers.py
+index c6d03b1..ce27bac 100644
+--- a/plugins/quickstart/providers.py
++++ b/plugins/quickstart/providers.py
+@@ -235,15 +235,36 @@ def probe(provider: Provider, key: str, opener: Any = None) -> Tuple[bool, str,
+     return True, "the key works", models
+ 
+ 
++# Ids that answer one narrow question and cannot hold a conversation: safety classifiers,
++# embedding models, rerankers. Picking one gives a config that looks fine and answers nothing.
++NOT_A_CHAT_MODEL = ("guard", "embed", "rerank", "classifier", "moderation", "reward-model")
++
++
++def usable_model(model: str) -> bool:
++    """False for the ids in NOT_A_CHAT_MODEL."""
++    low = model.lower()
++    return not any(part in low for part in NOT_A_CHAT_MODEL)
++
++
+ def pick_model(provider: Provider, models: List[str]) -> Optional[str]:
+-    """The first model whose id matches this provider's preference, else the first one offered."""
+-    if not models:
++    """The first usable model whose id matches this provider's preference, else the first usable one.
++
++    Usable means it can hold a conversation: guard, nemoguard, embed and rerank ids are skipped
++    before any preference match, so a llama-family classifier never wins on the family name.
++    Returns None when the provider offered nothing usable, so the caller asks instead of
++    writing a config that cannot answer.
++    """
++    usable = [model for model in models if usable_model(model)]
++    if not usable:
+         return None
+     for needle in provider.prefer_model:
+-        for model in models:
++        for model in usable:
+             if needle in model:
+                 return model
+-    return models[0]
++    for model in usable:
++        if "instruct" in model.lower() or "chat" in model.lower():
++            return model
++    return usable[0]
+ 
+ 
+ def plain_phone(value: str) -> Tuple[bool, str]:
+@@ -258,4 +279,4 @@ def plain_phone(value: str) -> Tuple[bool, str]:
+ 
+ 
+ __all__ = ["Provider", "PROVIDERS", "detect", "provider_by_id", "free_options", "usable",
+-           "known_here", "probe", "pick_model", "plain_phone"]
++           "known_here", "probe", "pick_model", "plain_phone", "usable_model"]
+diff --git a/tests/plugins/test_quickstart_plugin.py b/tests/plugins/test_quickstart_plugin.py
+index 18a5b28..032ae83 100644
+--- a/tests/plugins/test_quickstart_plugin.py
++++ b/tests/plugins/test_quickstart_plugin.py
+@@ -142,10 +142,32 @@ def test_dry_run_writes_nothing(quickstart, monkeypatch):
+     assert not quickstart.cli.owner_file().exists()
+ 
+ 
+-def test_non_interactive_needs_a_key_and_a_phone(quickstart):
++def test_non_interactive_needs_a_key_and_a_phone(quickstart, monkeypatch):
+     with pytest.raises(SystemExit) as missing_key:
+         quickstart.cli.run(_args(phone="+12025550143"))
+     assert missing_key.value.code == 2
++    # The probe is stubbed: without this the test depends on what a provider says about a fake key.
++    monkeypatch.setattr(
++        quickstart.providers, "probe", lambda provider, key: (True, "the key works", ["llama-3.3-70b"])
++    )
+     with pytest.raises(SystemExit) as missing_phone:
+         quickstart.cli.run(_args(key="gsk_x"))
+     assert missing_phone.value.code == 2
++
++
++def test_pick_model_never_lands_on_a_classifier(quickstart):
++    """A guard or embed id answers one narrow question; a config built on one cannot talk."""
++    provider = quickstart.providers.provider_by_id("nvidia")
++    models = [
++        "nvidia/llama-3.1-nemoguard-8b-topic-control",
++        "nvidia/nv-embed-v1",
++        "meta/llama-3.3-70b-instruct",
++        "nvidia/rerank-qa-mistral-4b",
++    ]
++    assert quickstart.providers.pick_model(provider, models) == "meta/llama-3.3-70b-instruct"
++
++
++def test_pick_model_returns_none_when_nothing_can_hold_a_conversation(quickstart):
++    provider = quickstart.providers.provider_by_id("nvidia")
++    models = ["nvidia/nemoguard-jailbreak-detect", "nvidia/nv-embed-v1", "nvidia/rerank-qa-mistral-4b"]
++    assert quickstart.providers.pick_model(provider, models) is None
+-- 
+2.34.1
+

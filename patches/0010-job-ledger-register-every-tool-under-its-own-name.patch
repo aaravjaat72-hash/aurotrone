@@ -1,0 +1,77 @@
+From ced3dc9cf58e98d4c1860b59bca6885bff84a441 Mon Sep 17 00:00:00 2001
+From: Aurotrone contributors <aurotrone@example.invalid>
+Date: Fri, 11 Dec 2026 20:24:13 +0530
+Subject: [PATCH 10/17] job-ledger: register every tool under its own name
+
+A tuple was used as a dict key for job_clear_wall, so six tool names were
+registered as a tuple and the registry's sort raised TypeError on the first
+turn: with the plugin enabled every chat request failed.
+
+Each of those six tools already had its own schema and handler below, so the
+fix is the one-line key. A test now calls register() and asserts every name is
+a string, unique, and matches SCHEMAS and HANDLERS, which is the check the
+smoke runs never made.
+---
+ plugins/job-ledger/tools.py             |  4 ++--
+ tests/plugins/test_job_ledger_plugin.py | 26 +++++++++++++++++++++++++
+ 2 files changed, 28 insertions(+), 2 deletions(-)
+
+diff --git a/plugins/job-ledger/tools.py b/plugins/job-ledger/tools.py
+index c1d310f..0287f2d 100644
+--- a/plugins/job-ledger/tools.py
++++ b/plugins/job-ledger/tools.py
+@@ -447,7 +447,7 @@ SCHEMAS["job_escalate"] = _schema(
+     ["kind", "detail"],
+ )
+ 
+-SCHEMAS["job_clear_wall", "job_wait", "job_resume", "job_run_end", "job_takeover", "job_takeover_done"] = _schema(
++SCHEMAS["job_clear_wall"] = _schema(
+     "job_clear_wall",
+     "Clear a recorded wall for a host, after the owner has answered on this job. Refused until "
+     "there is an answer from them.",
+@@ -461,7 +461,7 @@ SCHEMAS["job_clear_wall", "job_wait", "job_resume", "job_run_end", "job_takeover
+ HANDLERS["job_plan"] = job_plan
+ HANDLERS["job_route"] = job_route
+ HANDLERS["job_escalate"] = job_escalate
+-HANDLERS["job_clear_wall", "job_wait", "job_resume", "job_run_end", "job_takeover", "job_takeover_done"] = job_clear_wall
++HANDLERS["job_clear_wall"] = job_clear_wall
+ 
+ SCHEMAS["job_wait"] = _schema(
+     "job_wait",
+diff --git a/tests/plugins/test_job_ledger_plugin.py b/tests/plugins/test_job_ledger_plugin.py
+index fd6e79d..cea8767 100644
+--- a/tests/plugins/test_job_ledger_plugin.py
++++ b/tests/plugins/test_job_ledger_plugin.py
+@@ -221,3 +221,29 @@ def test_the_kill_switch_disables_every_hook(plugin, ledger, monkeypatch):
+     monkeypatch.setenv("JOB_LEDGER_DISABLE", "1")
+     assert plugin._on_pre_llm_call(session_id="sess-5") is None
+     assert plugin._on_pre_stop(session_id="sess-5", attempt=0, max_attempts=2) is None
++
++
++def test_register_gives_every_tool_a_string_name(plugin):
++    """A tool name has to be a string: the registry sorts names, so a tuple key crashes the turn."""
++    seen = []
++
++    class Ctx:
++        def register_tool(self, **kwargs):
++            seen.append(kwargs)
++
++        def register_hook(self, *args, **kwargs):
++            pass
++
++        def register_command(self, *args, **kwargs):
++            pass
++
++        def register_cli_command(self, *args, **kwargs):
++            pass
++
++    plugin.register(Ctx())
++    names = [item["name"] for item in seen]
++    assert names, "register() registered nothing"
++    assert all(isinstance(name, str) and name for name in names)
++    assert sorted(names) == sorted(set(names)), "a tool name was registered twice"
++    assert set(names) == set(plugin._tools.SCHEMAS) == set(plugin._tools.HANDLERS)
++    assert len(names) == len(plugin._tools.SCHEMAS)
+-- 
+2.34.1
+

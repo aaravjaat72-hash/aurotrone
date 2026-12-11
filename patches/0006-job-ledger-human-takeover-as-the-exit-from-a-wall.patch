@@ -1,0 +1,523 @@
+From ae57f1a0a572a030008ac11d5d1179008eca1411 Mon Sep 17 00:00:00 2001
+From: Aurotrone contributors <aurotrone@example.invalid>
+Date: Fri, 11 Dec 2026 20:24:13 +0530
+Subject: [PATCH 06/17] job-ledger: human takeover as the exit from a wall
+
+Stopping at a captcha was only half the job. A wall left the work parked with a message and no
+way forward, which is where a person gives up on the agent rather than the site.
+
+job_takeover hands the page over: it parks the live page for the owner, holds the job's lease
+for two hours so no scheduled run takes it, and returns the handoff. With a live-view URL the
+handoff is a link the owner taps and finishes in the session that holds the cookies; without
+one the tool says plainly that no live view is configured and tells the model to name the page
+and wait. No URL is invented and no transport is faked.
+
+While a takeover is open, pre_tool_call blocks the host and the injected block says the owner
+is working; the stop gate stays silent. job_takeover_done clears that host's block for this
+job, releases the lease and resumes from the step the job was on. The takeover row stays on
+the record with what was asked and what the owner said.
+
+No captcha bypass of any kind is built or endorsed: not a solver, not an extension, not an
+alternate identity. The only exit is the owner's own hands.
+---
+ plugins/job-ledger/README.md              |  16 +++
+ plugins/job-ledger/__init__.py            |  20 ++--
+ plugins/job-ledger/ledger.py              | 127 ++++++++++++++++++++-
+ plugins/job-ledger/plugin.yaml            |   2 +
+ plugins/job-ledger/tools.py               |  66 ++++++++++-
+ tests/plugins/test_job_ledger_takeover.py | 128 ++++++++++++++++++++++
+ 6 files changed, 346 insertions(+), 13 deletions(-)
+ create mode 100644 tests/plugins/test_job_ledger_takeover.py
+
+diff --git a/plugins/job-ledger/README.md b/plugins/job-ledger/README.md
+index a3270cd..2fb90b8 100644
+--- a/plugins/job-ledger/README.md
++++ b/plugins/job-ledger/README.md
+@@ -24,6 +24,7 @@ can answer "I couldn't" and end the turn.
+ | Compression remap | `post_compaction` hook | Keeps the job reachable after the session id rotates. |
+ | Routes and replanning | `job_plan`, `job_route` | The approaches for a step, in order. A dead end marks that route failed and names the next one; a failure is classified (dead page, rate limit, transient, auth) so the next try is a different kind of try. |
+ | Hard stop | `job_escalate`, `pre_tool_call` guard | A human-verification or signup wall stops the job, remembers the host, and blocks further network calls at it until the owner answers. |
++| Human takeover | `job_takeover`, `job_takeover_done` | The exit from a wall: park the live page for the owner, hold the lease so no other run takes the job, wait, and on their return resume from the step it was on. The wall stays on the record. |
+ | Waiting | `job_wait` | Parks a job until a time ("in 45m", an ISO time) and asks the existing Hermes scheduler for one fire that resumes it. No sleeping, no polling loop, no dropped task. |
+ | Scheduled resume | `job_resume`, `job_run_end` | The fired run takes the job's lease, binds itself to the job's conversation so the record is in context, and releases the lease when it ends. A second run cannot take a leased job. |
+ | Visibility | `/job` | Lists the open jobs for a person to read. |
+@@ -62,6 +63,21 @@ a puzzle to solve. The job stops:
+ - the wall clears only when the owner answers on that job (`job_clear_wall` refuses until
+   then). Recorded walls stop blocking after 30 days.
+ 
++### The exit from a wall: a human takeover
++
++Stopping is only half of it; the job has to get moving again. `job_takeover` parks the live
++page for the owner, holds the job's lease for two hours so no scheduled run takes it, and
++returns the handoff text:
++
++- with a live-view URL (the browser provider gave one): send the link, the owner finishes the
++  check in the same session that holds the cookies, and nothing else on that host runs meanwhile;
++- without one: no link is invented. The tool says so and tells the model to name the page and
++  wait. A takeover that needs a live view needs a transport that has one.
++
++When the owner says they are done, `job_takeover_done` clears that host's block for the job,
++releases the lease and resumes from the step the job was on. The takeover row stays on the
++record with what was asked and what they said.
++
+ The rule exists because a bot that "learns" to get past these walls will also sign up for
+ accounts nobody authorised. Signing up is the owner's decision, never a step the agent takes.
+ 
+diff --git a/plugins/job-ledger/__init__.py b/plugins/job-ledger/__init__.py
+index 0b99195..407b335 100644
+--- a/plugins/job-ledger/__init__.py
++++ b/plugins/job-ledger/__init__.py
+@@ -110,16 +110,22 @@ def _on_pre_tool_call(
+         conversation = _conversation_of(session_id, conversation_id)
+         job = ledger.active_job(conversation) if conversation else None
+         if job is not None and job["status"] == "needs_owner" and _planner.is_network_call(tool_name, args):
+-            return {
+-                "action": "block",
+-                "message": (
++            takeover = job.get("takeover") or {}
++            if takeover.get("open"):
++                message = (
++                    f"job-ledger stopped this call: the owner is solving a human check for job "
++                    f"{job['job_id']} at {takeover.get('url') or 'the page you were on'}. Wait for "
++                    "them; call job_takeover_done when they say they are done."
++                )
++            else:
++                message = (
+                     f"job-ledger stopped this call: job {job['job_id']} is waiting on the owner "
+                     f"({job['block_reason']}). A human-verification or signup wall is the owner's "
+                     "decision. Do not retry it, do not change route for the same goal, do not use "
+-                    "another identity or account, and do not look for a bypass. Tell them what you "
+-                    "were doing and what the page asked for."
+-                ),
+-            }
++                    "another identity or account, and do not look for a bypass. If the page can be "
++                    "handed over, call job_takeover; otherwise tell them what it asks for."
++                )
++            return {"action": "block", "message": message}
+         for host in _planner.hosts_in(args):
+             wall = ledger.wall_for(host)
+             if wall is None:
+diff --git a/plugins/job-ledger/ledger.py b/plugins/job-ledger/ledger.py
+index 6aed9a5..3d7e70b 100644
+--- a/plugins/job-ledger/ledger.py
++++ b/plugins/job-ledger/ledger.py
+@@ -127,6 +127,15 @@ CREATE TABLE IF NOT EXISTS runs (
+     note TEXT NOT NULL DEFAULT '',
+     at REAL NOT NULL
+ );
++CREATE TABLE IF NOT EXISTS takeovers (
++    job_id TEXT PRIMARY KEY,
++    url TEXT NOT NULL DEFAULT '',
++    host TEXT NOT NULL DEFAULT '',
++    how TEXT NOT NULL DEFAULT '',
++    note TEXT NOT NULL DEFAULT '',
++    opened_at REAL NOT NULL,
++    closed_at REAL
++);
+ CREATE TABLE IF NOT EXISTS session_alias (
+     session_id TEXT PRIMARY KEY,
+     conversation_id TEXT NOT NULL
+@@ -172,9 +181,22 @@ class JobLedger:
+             conn.execute("PRAGMA synchronous=NORMAL")
+             conn.execute("PRAGMA busy_timeout=5000")
+             conn.executescript(_SCHEMA)
++            self._migrate(conn)
+             self._conn = conn
+         return self._conn
+ 
++    def _migrate(self, conn: sqlite3.Connection) -> None:
++        """Add columns an older database predates. Cheap, idempotent, no data loss."""
++        for table, column, ddl in (
++            ("takeovers", "host", "ALTER TABLE takeovers ADD COLUMN host TEXT NOT NULL DEFAULT ''"),
++        ):
++            try:
++                cols = {str(r["name"]) for r in conn.execute(f"PRAGMA table_info({table})")}
++                if cols and column not in cols:
++                    conn.execute(ddl)
++            except Exception:
++                pass
++
+     def close(self) -> None:
+         if self._conn is not None:
+             self._conn.close()
+@@ -272,6 +294,7 @@ class JobLedger:
+             "questions": questions,
+             "routes": self.routes(job_id),
+             "wait": self.wait_for(job_id),
++            "takeover": self.takeover_for(job_id),
+             "claim": self.claim_for(job_id),
+             "runs": self.recent_runs(job_id),
+             "attempts": self._attempt_summary(job_id),
+@@ -587,9 +610,9 @@ class JobLedger:
+         snapshot = self.snapshot(job_id)
+         snapshot["hard_stop"] = True
+         snapshot["owner_report"] = (
+-            "Tell the owner what you were doing, the exact page and what it asked for, and ask them "
+-            "to do the human step themselves. Do not retry, do not change route for the same goal, "
+-            "do not create an account, do not look for a workaround."
++            "Tell the owner what you were doing, the exact page and what it asked for, and hand it "
++            "over: call job_takeover so they can solve it in place, then wait. Do not retry, do not "
++            "change route for the same goal, do not create an account, do not look for a workaround."
+         )
+         return snapshot
+ 
+@@ -710,6 +733,99 @@ class JobLedger:
+         return [{"source": str(r["source"]), "outcome": str(r["outcome"]),
+                  "note": str(r["note"]), "at": float(r["at"])} for r in rows]
+ 
++
++    # -- human takeover --------------------------------------------------
++
++    TAKEOVER_TTL_SECONDS = 7200
++
++    def open_takeover(
++        self, job_id: str, url: str = "", how: str = "", note: str = "", host: str = "",
++    ) -> Dict[str, Any]:
++        """Hand the live page to the owner and hold the job until they come back.
++
++        ``how`` is the transport actually available: ``live_view`` (a URL the browser provider
++        gave), ``local_screen`` (the owner is at the machine), or ``manual`` (they solve it on
++        their own device). No transport is invented here: an empty ``url`` means the handoff
++        has to be explained rather than linked.
++        """
++        job = self._job_row(job_id)
++        if str(job["status"]) in _TERMINAL:
++            raise LedgerError(f"Job {job_id} is already {job['status']}.")
++        db = self._db()
++        db.execute(
++            "INSERT INTO takeovers (job_id, url, host, how, note, opened_at) VALUES (?, ?, ?, ?, ?, ?) "
++            "ON CONFLICT(job_id) DO UPDATE SET url=excluded.url, host=excluded.host, how=excluded.how, "
++            "note=excluded.note, opened_at=excluded.opened_at, closed_at=NULL",
++            (job_id, _clean(url, 500), _clean(host, 200).lower(), _clean(how, 40),
++             _clean(note, MAX_NOTE_CHARS), self._now()),
++        )
++        db.execute(
++            "UPDATE jobs SET status = 'needs_owner', updated_at = ? WHERE id = ?", (self._now(), job_id)
++        )
++        # Hold the lease for the length of a human's attention so no other run takes the job.
++        db.execute(
++            "INSERT INTO claims (job_id, owner, until) VALUES (?, 'takeover', ?) "
++            "ON CONFLICT(job_id) DO UPDATE SET owner='takeover', until=excluded.until",
++            (job_id, self._now() + self.TAKEOVER_TTL_SECONDS),
++        )
++        db.commit()
++        snapshot = self.snapshot(job_id)
++        if snapshot.get("takeover", {}).get("url"):
++            snapshot["handoff"] = (
++                "Send the owner this link and ask them to finish the check there. Wait; do not touch "
++                "that site meanwhile."
++            )
++        else:
++            snapshot["handoff"] = (
++                "No live view is configured, so there is no link to send. Tell the owner exactly which "
++                "page it is, what it asks for, and that the browser session is parked there. Wait for "
++                "them; do not retry it or look for a workaround."
++            )
++        return snapshot
++
++    def takeover_for(self, job_id: str) -> Optional[Dict[str, Any]]:
++        row = self._db().execute("SELECT * FROM takeovers WHERE job_id = ?", (job_id,)).fetchone()
++        if row is None:
++            return None
++        return {"url": str(row["url"]), "host": str(row["host"]), "how": str(row["how"]),
++                "note": str(row["note"]),
++                "opened_at": float(row["opened_at"]),
++                "closed_at": float(row["closed_at"]) if row["closed_at"] is not None else None,
++                "open": row["closed_at"] is None}
++
++    def close_takeover(self, job_id: str, done: bool, note: str = "") -> Dict[str, Any]:
++        """The owner is back. Resume from the step the job was on; the wall stays recorded."""
++        job = self._job_row(job_id)
++        takeover = self.takeover_for(job_id)
++        if takeover is None or not takeover["open"]:
++            raise LedgerError("No takeover is open on this job.")
++        db = self._db()
++        db.execute(
++            "UPDATE takeovers SET closed_at = ?, note = ? WHERE job_id = ?",
++            (self._now(), _clean(note, MAX_NOTE_CHARS) or takeover["note"], job_id),
++        )
++        if done:
++            host = takeover.get("host") or ""
++            if not host:
++                try:
++                    from .planner import host_of
++
++                    host = host_of(takeover.get("note") or "")
++                except Exception:
++                    host = ""
++            if host:
++                db.execute("DELETE FROM walls WHERE host = ?", (host,))
++            db.execute(
++                "UPDATE jobs SET status = 'open', block_reason = '', updated_at = ? WHERE id = ?",
++                (self._now(), job_id),
++            )
++            db.execute("DELETE FROM claims WHERE job_id = ?", (job_id,))
++        db.commit()
++        snapshot = self.snapshot(job_id)
++        snapshot["resumed"] = bool(done)
++        snapshot["resume_from"] = snapshot["next_step"]
++        return snapshot
++
+     # -- prompt rendering ----------------------------------------------
+ 
+     def render_for_prompt(self, conversation_id: str) -> Optional[str]:
+@@ -733,6 +849,11 @@ class JobLedger:
+             lines.append(f"Blocked: {job['block_reason']}")
+         if job["status"] == "needs_owner":
+             lines.insert(1, HARD_STOP_BANNER.format(job_id=job["job_id"], reason=job["block_reason"]))
++        if job.get("takeover") and job["takeover"]["open"]:
++            where = job["takeover"]["url"] or "the page you were on"
++            lines.insert(1, f"[TAKEOVER OPEN on {job['job_id']}] The owner is solving a human check at {where}. "
++                            "Do not touch that site, do not retry, do not work around it. When they say they are "
++                            "done, call job_takeover_done; the job resumes from the next step.")
+         if job.get("wait"):
+             lines.append(f"Waiting until {job['wait']['until']} to resume" + (f": {job['wait']['why']}" if job["wait"]["why"] else ""))
+         if job.get("claim"):
+diff --git a/plugins/job-ledger/plugin.yaml b/plugins/job-ledger/plugin.yaml
+index 9ff3dfc..d8a8194 100644
+--- a/plugins/job-ledger/plugin.yaml
++++ b/plugins/job-ledger/plugin.yaml
+@@ -18,6 +18,8 @@ provides_tools:
+   - job_wait
+   - job_resume
+   - job_run_end
++  - job_takeover
++  - job_takeover_done
+ provides_hooks:
+   - pre_llm_call
+   - pre_tool_call
+diff --git a/plugins/job-ledger/tools.py b/plugins/job-ledger/tools.py
+index d21e691..c1d310f 100644
+--- a/plugins/job-ledger/tools.py
++++ b/plugins/job-ledger/tools.py
+@@ -266,6 +266,37 @@ def job_run_end(args: Dict[str, Any], **kwargs: Any) -> str:
+     return dump({"released": True})
+ 
+ 
++def job_takeover(args: Dict[str, Any], **kwargs: Any) -> str:
++    """Hand the live page to the owner, hold the job, and wait."""
++    conversation_id = _conversation(kwargs)
++    try:
++        job_id = _job_id(args, conversation_id)
++        job = get_ledger().open_takeover(
++            job_id,
++            url=str(args.get("url") or ""),
++            how=str(args.get("how") or ""),
++            note=str(args.get("note") or ""),
++            host=str(args.get("host") or ""),
++        )
++    except LedgerError as err:
++        return _fail(str(err))
++    return dump({"job": job, "handoff": job.get("handoff", "")})
++
++
++def job_takeover_done(args: Dict[str, Any], **kwargs: Any) -> str:
++    """The owner is back: clear the wall for this job and continue from the step it was on."""
++    conversation_id = _conversation(kwargs)
++    try:
++        job_id = _job_id(args, conversation_id)
++        job = get_ledger().close_takeover(
++            job_id, done=bool(args.get("done", True)), note=str(args.get("note") or "")
++        )
++    except LedgerError as err:
++        return _fail(str(err))
++    return dump({"job": job,
++                 "note": "Resume from the next step; do not repeat steps already done."})
++
++
+ def _schema(name: str, description: str, properties: Dict[str, Any], required: List[str]) -> Dict[str, Any]:
+     parameters: Dict[str, Any] = {"type": "object", "properties": properties}
+     if required:
+@@ -416,7 +447,7 @@ SCHEMAS["job_escalate"] = _schema(
+     ["kind", "detail"],
+ )
+ 
+-SCHEMAS["job_clear_wall", "job_wait", "job_resume", "job_run_end"] = _schema(
++SCHEMAS["job_clear_wall", "job_wait", "job_resume", "job_run_end", "job_takeover", "job_takeover_done"] = _schema(
+     "job_clear_wall",
+     "Clear a recorded wall for a host, after the owner has answered on this job. Refused until "
+     "there is an answer from them.",
+@@ -430,7 +461,7 @@ SCHEMAS["job_clear_wall", "job_wait", "job_resume", "job_run_end"] = _schema(
+ HANDLERS["job_plan"] = job_plan
+ HANDLERS["job_route"] = job_route
+ HANDLERS["job_escalate"] = job_escalate
+-HANDLERS["job_clear_wall", "job_wait", "job_resume", "job_run_end"] = job_clear_wall
++HANDLERS["job_clear_wall", "job_wait", "job_resume", "job_run_end", "job_takeover", "job_takeover_done"] = job_clear_wall
+ 
+ SCHEMAS["job_wait"] = _schema(
+     "job_wait",
+@@ -471,7 +502,36 @@ HANDLERS["job_wait"] = job_wait
+ HANDLERS["job_resume"] = job_resume
+ HANDLERS["job_run_end"] = job_run_end
+ 
++SCHEMAS["job_takeover"] = _schema(
++    "job_takeover",
++    "Hand a human-verification or signup wall to the owner: park the live page for them, hold the "
++    "job, and wait. Use it instead of retrying, switching routes or looking for a bypass.",
++    {
++        "job_id": _JOB_ID,
++        "url": {"type": "string", "description": "Live-view URL if the browser gave one. Omit when there is none."},
++        "host": {"type": "string", "description": "The site that showed the wall, so the job can clear it on return."},
++        "how": {"type": "string", "description": "live_view, local_screen, or manual."},
++        "note": {"type": "string", "description": "What the page asks for, and which page it is."},
++    },
++    [],
++)
++
++SCHEMAS["job_takeover_done"] = _schema(
++    "job_takeover_done",
++    "The owner says they finished the human step: clear that wall for this job and resume from the "
++    "next step. Call it only when they say they are done.",
++    {
++        "job_id": _JOB_ID,
++        "done": {"type": "boolean", "description": "True when they finished it, false when they gave up."},
++        "note": {"type": "string", "description": "What they said, in one line."},
++    },
++    [],
++)
++
++HANDLERS["job_takeover"] = job_takeover
++HANDLERS["job_takeover_done"] = job_takeover_done
++
+ 
+ __all__ = ["SCHEMAS", "HANDLERS", "job_open", "job_status", "job_update", "job_ask",
+            "job_answer", "job_block", "job_finish", "job_plan", "job_route", "job_escalate",
+-           "job_clear_wall", "job_wait", "job_resume", "job_run_end"]
++           "job_clear_wall", "job_wait", "job_resume", "job_run_end", "job_takeover", "job_takeover_done"]
+diff --git a/tests/plugins/test_job_ledger_takeover.py b/tests/plugins/test_job_ledger_takeover.py
+new file mode 100644
+index 0000000..c6d8ac9
+--- /dev/null
++++ b/tests/plugins/test_job_ledger_takeover.py
+@@ -0,0 +1,128 @@
++"""Tests for the human takeover: hand the page over, hold the job, resume on return."""
++
++from __future__ import annotations
++
++import importlib.util
++import json
++import sys
++import types
++from pathlib import Path
++
++import pytest
++
++REPO_ROOT = Path(__file__).resolve().parents[2]
++PLUGIN_DIR = REPO_ROOT / "plugins" / "job-ledger"
++
++
++def _load_package():
++    name = "hermes_plugins.job_ledger"
++    if name in sys.modules:
++        return sys.modules[name]
++    if "hermes_plugins" not in sys.modules:
++        namespace = types.ModuleType("hermes_plugins")
++        namespace.__path__ = []
++        sys.modules["hermes_plugins"] = namespace
++    spec = importlib.util.spec_from_file_location(
++        name, PLUGIN_DIR / "__init__.py", submodule_search_locations=[str(PLUGIN_DIR)]
++    )
++    module = importlib.util.module_from_spec(spec)
++    sys.modules[name] = module
++    spec.loader.exec_module(module)
++    return module
++
++
++@pytest.fixture()
++def plugin(tmp_path, monkeypatch):
++    monkeypatch.setenv("HERMES_HOME", str(tmp_path / ".hermes"))
++    module = _load_package()
++    module.store.reset_ledger()
++    yield module
++    module.store.reset_ledger()
++
++
++@pytest.fixture()
++def ledger(plugin):
++    return plugin.store.get_ledger()
++
++
++def _walled_job(ledger, conversation="conv-1"):
++    job = ledger.open_job(conversation, "Book slot", "booked", ["find a slot", "confirm"])
++    out = ledger.record_route(job["job_id"], "site form", "verify you are human", host="clinic.example.com")
++    assert out["hard_stop"] is True
++    return job
++
++
++def test_a_wall_tells_the_agent_to_hand_it_over(ledger):
++    out = ledger.record_route(
++        ledger.open_job("conv-0", "B", "g", ["s"])["job_id"], "site", "captcha", host="a.example.com"
++    )
++    assert "job_takeover" in out["owner_report"]
++    assert "wait" in out["owner_report"]
++
++
++def test_takeover_holds_the_lease_and_names_the_page(ledger):
++    job = _walled_job(ledger)
++    taken = ledger.open_takeover(
++        job["job_id"], url="https://live.example.com/abc", how="live_view", host="clinic.example.com"
++    )
++    assert taken["takeover"]["open"] is True
++    assert taken["status"] == "needs_owner"
++    assert ledger.claim_for(job["job_id"])["owner"] == "takeover"
++    assert "Send the owner this link" in taken["handoff"]
++    assert "TAKEOVER OPEN" in ledger.render_for_prompt("conv-1")
++    assert ledger.stop_nudge("conv-1") is None
++
++
++def test_without_a_live_view_no_link_is_invented(ledger):
++    job = _walled_job(ledger)
++    taken = ledger.open_takeover(job["job_id"], how="manual", host="clinic.example.com", note="the captcha page")
++    assert taken["takeover"]["url"] == ""
++    assert "No live view is configured" in taken["handoff"]
++
++
++def test_the_host_stays_blocked_while_he_works(plugin, ledger):
++    job = _walled_job(ledger)
++    ledger.open_takeover(job["job_id"], url="https://live.example.com/abc", host="clinic.example.com")
++    ledger.bind_session("sess-1", "conv-1")
++    blocked = plugin._on_pre_tool_call(
++        tool_name="browser_navigate", args={"url": "https://clinic.example.com/book"}, session_id="sess-1"
++    )
++    assert blocked["action"] == "block"
++    assert "owner is solving" in blocked["message"]
++
++
++def test_returning_resumes_the_same_step_and_clears_the_wall(ledger):
++    job = _walled_job(ledger)
++    ledger.open_takeover(job["job_id"], how="manual", host="clinic.example.com")
++    back = ledger.close_takeover(job["job_id"], done=True, note="solved it")
++    assert back["status"] == "open"
++    assert back["resume_from"] == "find a slot"
++    assert back["next_step"] == "find a slot"
++    assert ledger.wall_for("clinic.example.com") is None
++    assert ledger.claim_for(job["job_id"]) is None
++    # the takeover itself stays on the record
++    assert ledger.takeover_for(job["job_id"])["open"] is False
++
++
++def test_giving_up_keeps_the_job_and_the_wall(ledger):
++    job = _walled_job(ledger)
++    ledger.open_takeover(job["job_id"], how="manual", host="clinic.example.com")
++    back = ledger.close_takeover(job["job_id"], done=False, note="could not do it")
++    assert back["status"] == "needs_owner"
++    assert ledger.wall_for("clinic.example.com") is not None
++
++
++def test_takeover_tools_round_trip(plugin):
++    opened = json.loads(plugin.tools.job_open(
++        {"title": "T", "goal": "G", "steps": ["s"]}, conversation_id="conv-2"
++    ))
++    job_id = opened["job"]["job_id"]
++    taken = json.loads(plugin.tools.job_takeover(
++        {"job_id": job_id, "url": "https://v.example.com/1", "how": "live_view", "host": "v.example.com"},
++        conversation_id="conv-2",
++    ))
++    assert taken["job"]["takeover"]["open"] is True
++    done = json.loads(plugin.tools.job_takeover_done(
++        {"job_id": job_id, "done": True, "note": "finished"}, conversation_id="conv-2"
++    ))
++    assert done["job"]["status"] == "open"
+-- 
+2.34.1
+

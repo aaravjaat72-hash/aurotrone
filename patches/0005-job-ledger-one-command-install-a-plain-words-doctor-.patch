@@ -1,0 +1,643 @@
+From aeec6b5e96e78d64b08cc3f0acf8a6ad3c4ee0cc Mon Sep 17 00:00:00 2001
+From: Aurotrone contributors <aurotrone@example.invalid>
+Date: Fri, 11 Dec 2026 20:24:13 +0530
+Subject: [PATCH 05/17] job-ledger: one-command install, a plain-words doctor,
+ and a resume verb
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Hermes ships hermes doctor and hermes gateway install already, so this adds the narrow layer
+that was missing rather than a second installer: one command that puts this plugin on a box
+and then answers the question a person actually has — will my tasks keep running?
+
+install.sh: copies the plugin, enables it, applies the patch series on a branch when a
+checkout sits beside the script (and detects an already-applied tree), installs the gateway
+service, enables linger so it survives a reboot, then runs the doctor. Idempotent, --dry-run,
+--no-service, --no-patch. No Docker, no new dependency.
+
+hermes job-ledger doctor: plugin files and enabled state, job store writable, gateway service
+installed + active + enabled at boot, scheduler ticked, open work, work waiting on a person,
+recorded walls. Every failure carries the command that fixes it; exit 1 when something would
+stop tasks from running.
+
+hermes job-ledger resume [id]: the record, the steps, the open question, and the exact line to
+paste to continue. Named as a CLI verb because Hermes already owns /resume for session
+transcripts — a plugin /resume would shadow it.
+---
+ plugins/job-ledger/README.md         |  19 ++
+ plugins/job-ledger/__init__.py       |  12 +-
+ plugins/job-ledger/cli.py            | 305 +++++++++++++++++++++++++++
+ plugins/job-ledger/install.sh        | 136 ++++++++++++
+ tests/plugins/test_job_ledger_cli.py |  84 ++++++++
+ 5 files changed, 555 insertions(+), 1 deletion(-)
+ create mode 100644 plugins/job-ledger/cli.py
+ create mode 100755 plugins/job-ledger/install.sh
+ create mode 100644 tests/plugins/test_job_ledger_cli.py
+
+diff --git a/plugins/job-ledger/README.md b/plugins/job-ledger/README.md
+index fbcb5ad..a3270cd 100644
+--- a/plugins/job-ledger/README.md
++++ b/plugins/job-ledger/README.md
+@@ -27,6 +27,25 @@ can answer "I couldn't" and end the turn.
+ | Waiting | `job_wait` | Parks a job until a time ("in 45m", an ISO time) and asks the existing Hermes scheduler for one fire that resumes it. No sleeping, no polling loop, no dropped task. |
+ | Scheduled resume | `job_resume`, `job_run_end` | The fired run takes the job's lease, binds itself to the job's conversation so the record is in context, and releases the lease when it ends. A second run cannot take a leased job. |
+ | Visibility | `/job` | Lists the open jobs for a person to read. |
++| CLI | `hermes job-ledger status\|doctor\|resume` | Status of the open work, a plain-words doctor (will tasks keep running?), and the record plus the line that continues it. |
++| One-command setup | `install.sh` | Copies the plugin, enables it, applies the patch series on a branch if a checkout is beside it, installs the gateway service, and runs the doctor. Idempotent, `--dry-run` available. |
++
++## Doctor, resume and install
++
++`hermes job-ledger doctor` answers one question in plain words: will the work keep running?
++It checks the plugin files and that it is enabled, that the job store is writable, that the
++gateway service is installed, active **and enabled at boot**, that the scheduler has ticked,
++what is open, what is waiting on a person, and which sites recorded a wall. Each problem
++comes with the command that fixes it, and the exit code is non-zero when something would
++stop tasks from running.
++
++`hermes job-ledger resume [id]` prints the record and the exact line to paste into the chat
++to continue. It is a CLI verb, not `/resume`: Hermes already owns `/resume` for session
++transcripts.
++
++`install.sh` does the whole box in one command: files, enable, the patch series on a branch
++(only when a checkout sits beside the script), the gateway service, linger, then the doctor.
++No Docker, no new package, no paid service, and it is safe to run twice.
+ 
+ ## Hard stops
+ 
+diff --git a/plugins/job-ledger/__init__.py b/plugins/job-ledger/__init__.py
+index 3cf03e2..0b99195 100644
+--- a/plugins/job-ledger/__init__.py
++++ b/plugins/job-ledger/__init__.py
+@@ -30,6 +30,7 @@ import logging
+ import os
+ from typing import Any, Dict, Optional
+ 
++from . import cli as _cli
+ from . import planner as _planner
+ from . import tools as _tools
+ from .store import get_ledger
+@@ -208,7 +209,16 @@ def register(ctx) -> None:
+     ctx.register_hook("pre_stop", _on_pre_stop)
+     ctx.register_hook("post_compaction", _on_post_compaction)
+     ctx.register_command("job", _job_command, description="Show the open jobs on this conversation")
+-    logger.debug("job-ledger registered: %d tools, 5 hooks, /job", len(_tools.SCHEMAS))
++    ctx.register_cli_command(
++        "job-ledger",
++        "Durable jobs: status, doctor, resume",
++        _cli.register_cli,
++        _cli.dispatch,
++        description="Inspect and resume the jobs this agent is carrying",
++    )
++    logger.debug(
++        "job-ledger registered: %d tools, 5 hooks, /job, hermes job-ledger", len(_tools.SCHEMAS)
++    )
+ 
+ 
+ __all__ = ["register"]
+diff --git a/plugins/job-ledger/cli.py b/plugins/job-ledger/cli.py
+new file mode 100644
+index 0000000..934fdef
+--- /dev/null
++++ b/plugins/job-ledger/cli.py
+@@ -0,0 +1,305 @@
++"""``hermes job-ledger ...`` — status, a plain-words doctor, and resume.
++
++Three verbs, all about one question: will the work I handed over still be running, and if not,
++what exactly is broken? The doctor checks the small number of things that actually stop this
++stack on a self-hosted box, and every line says what to do about it.
++
++The job-resume verb is a CLI command, not a ``/resume`` slash command: Hermes already owns
++``/resume`` for session transcripts. ``/job`` is the in-chat view.
++"""
++
++from __future__ import annotations
++
++import argparse
++import json
++import os
++import shutil
++import subprocess
++import sys
++import time
++from dataclasses import dataclass
++from pathlib import Path
++from typing import Callable, List, Optional
++
++from .store import get_ledger, ledger_path
++
++OK = "ok"
++WARN = "warn"
++FAIL = "fail"
++
++_LEVEL_ORDER = {OK: 0, WARN: 1, FAIL: 2}
++
++
++@dataclass
++class Check:
++    level: str
++    title: str
++    detail: str
++    fix: str = ""
++
++
++def hermes_home() -> Path:
++    try:
++        from hermes_constants import get_hermes_home  # type: ignore
++
++        return Path(get_hermes_home())
++    except Exception:
++        home = os.environ.get("HERMES_HOME")
++        return Path(home) if home else Path.home() / ".hermes"
++
++
++# -- individual checks ---------------------------------------------------
++
++
++def check_plugin_enabled(home: Path) -> Check:
++    installed = home / "plugins" / "job-ledger" / "plugin.yaml"
++    if not installed.exists():
++        return Check(FAIL, "Plugin files", f"not found at {installed}",
++                     "copy the plugin directory into ~/.hermes/plugins/job-ledger")
++    config = home / "config.yaml"
++    enabled: Optional[List[str]] = None
++    try:
++        import hermes_yaml as yaml  # type: ignore
++
++        data = yaml.safe_load(config.read_text(encoding="utf-8")) if config.exists() else {}
++        plugins = (data or {}).get("plugins") or {}
++        raw = plugins.get("enabled") if isinstance(plugins, dict) else None
++        if isinstance(raw, list):
++            enabled = [str(item) for item in raw]
++    except Exception:
++        enabled = None
++    if enabled is not None and "job-ledger" not in enabled and "*" not in enabled:
++        return Check(FAIL, "Plugin enabled", "installed but not in plugins.enabled",
++                     "hermes plugins enable job-ledger")
++    return Check(OK, "Plugin enabled", "installed" + ("" if enabled is None else ", enabled"))
++
++
++def check_ledger(home: Path) -> Check:
++    path = ledger_path()
++    try:
++        ledger = get_ledger()
++        ledger.bind_session("doctor-probe", "doctor-probe")
++        ledger.conversation_for("doctor-probe")
++    except Exception as err:  # noqa: BLE001 - the reason is the message
++        return Check(FAIL, "Job store", f"cannot use {path}: {type(err).__name__}: {err}",
++                     "check the disk is writable and not full; delete the file to start fresh")
++    return Check(OK, "Job store", str(path))
++
++
++def check_service(home: Path) -> Check:
++    unit = home.parent / ".config" / "systemd" / "user" / "hermes-gateway.service"
++    if not shutil.which("systemctl"):
++        return Check(WARN, "Gateway service", "no systemd on this machine",
++                     "start the gateway yourself: hermes gateway run")
++    if not unit.exists():
++        return Check(FAIL, "Gateway service", "hermes-gateway.service is not installed",
++                     "hermes gateway install")
++    state = _systemctl("is-active")
++    boot = _systemctl("is-enabled")
++    if state != "active":
++        return Check(FAIL, "Gateway service", f"installed but {state or 'unknown'}",
++                     "systemctl --user restart hermes-gateway")
++    if boot not in ("enabled", "static"):
++        return Check(WARN, "Gateway service", f"running now, but {boot or 'not enabled'} at boot",
++                     "systemctl --user enable hermes-gateway (and: loginctl enable-linger $USER)")
++    return Check(OK, "Gateway service", "active and starts at boot")
++
++
++def _systemctl(verb: str) -> str:
++    try:
++        out = subprocess.run(
++            ["systemctl", "--user", verb, "hermes-gateway"],
++            capture_output=True, text=True, timeout=5, check=False,
++        )
++        return (out.stdout or out.stderr or "").strip().splitlines()[0] if (out.stdout or out.stderr) else ""
++    except Exception:
++        return ""
++
++
++def check_scheduler(home: Path) -> Check:
++    jobs_file = home / "cron" / "jobs.json"
++    if not jobs_file.exists():
++        return Check(OK, "Scheduler", "no scheduled jobs yet (nothing has been parked)")
++    age = max(0, int(time.time() - jobs_file.stat().st_mtime))
++    try:
++        jobs = json.loads(jobs_file.read_text(encoding="utf-8"))
++        count = len(jobs) if isinstance(jobs, list) else len((jobs or {}).get("jobs") or [])
++    except Exception:
++        count = 0
++    human = f"{age // 3600}h ago" if age >= 3600 else f"{age // 60}m ago"
++    if age > 7 * 86400 and count:
++        return Check(WARN, "Scheduler", f"{count} job(s), last change {human}",
++                     "if you expected a run by now: hermes cron list")
++    return Check(OK, "Scheduler", f"{count} job(s), last change {human}")
++
++
++def check_work(home: Path) -> List[Check]:
++    checks: List[Check] = []
++    try:
++        ledger = get_ledger()
++        rows = ledger._db().execute(  # noqa: SLF001 - the doctor reads the store directly
++            "SELECT status, COUNT(*) AS n FROM jobs GROUP BY status"
++        ).fetchall()
++        counts = {str(r["status"]): int(r["n"]) for r in rows}
++    except Exception:
++        return checks
++    open_n = counts.get("open", 0) + counts.get("blocked", 0) + counts.get("needs_owner", 0)
++    if open_n:
++        checks.append(Check(OK, "Open work", f"{open_n} job(s) still open",
++                            "hermes job-ledger status for the list"))
++    if counts.get("needs_owner"):
++        checks.append(Check(WARN, "Waiting on you",
++                            f"{counts['needs_owner']} job(s) stopped for a human step",
++                            "hermes job-ledger status, then answer in chat"))
++    return checks
++
++
++def check_walls(home: Path) -> Check:
++    try:
++        rows = get_ledger()._db().execute("SELECT host, category FROM walls").fetchall()  # noqa: SLF001
++    except Exception:
++        return Check(OK, "Walls", "none recorded")
++    if not rows:
++        return Check(OK, "Walls", "none recorded")
++    hosts = ", ".join(f"{r['host']} ({str(r['category']).replace('_', ' ')})" for r in rows[:4])
++    return Check(WARN, "Walls", f"{len(rows)} site(s) asked for a human check: {hosts}",
++                 "answer the question in chat to clear one")
++
++
++CHECKS: tuple[Callable[[Path], object], ...] = (
++    check_plugin_enabled, check_ledger, check_service, check_scheduler, check_walls,
++)
++
++
++def run_checks(home: Optional[Path] = None) -> List[Check]:
++    home = home or hermes_home()
++    checks: List[Check] = []
++    for check in CHECKS:
++        try:
++            result = check(home)
++        except Exception as err:  # noqa: BLE001 - a broken check is a finding, not a crash
++            checks.append(Check(FAIL, check.__name__, f"the check itself failed: {err}", ""))
++            continue
++        if isinstance(result, list):
++            checks.extend(result)
++        else:
++            checks.append(result)  # type: ignore[arg-type]
++    checks.extend(check_work(home))
++    return checks
++
++
++def overall(checks: List[Check]) -> str:
++    level = OK
++    for check in checks:
++        if _LEVEL_ORDER.get(check.level, 0) > _LEVEL_ORDER[level]:
++            level = check.level
++    return level
++
++
++def format_report(checks: List[Check]) -> str:
++    """Plain lines: what is fine, what is broken, and the command that fixes it."""
++    marks = {OK: "[ok]  ", WARN: "[warn]", FAIL: "[fail]"}
++    lines = []
++    for check in checks:
++        lines.append(f"{marks.get(check.level, '[?]   ')} {check.title}: {check.detail}")
++        if check.fix and check.level != OK:
++            lines.append(f"        fix: {check.fix}")
++    worst = overall(checks)
++    summary = {
++        OK: "Everything needed for tasks to keep running is in place.",
++        WARN: "It will run, with the warnings above.",
++        FAIL: "Something above stops tasks from running. Fix that line first.",
++    }[worst]
++    lines += ["", summary]
++    return "\n".join(lines)
++
++
++# -- verbs ---------------------------------------------------------------
++
++
++def _cmd_status(args: argparse.Namespace) -> int:
++    ledger = get_ledger()
++    rows = ledger._db().execute(  # noqa: SLF001
++        "SELECT id, title, status, next_step, updated_at FROM jobs "
++        "WHERE status IN ('open','blocked','needs_owner') ORDER BY updated_at DESC LIMIT 50"
++    ).fetchall()
++    if not rows:
++        print("No open jobs.")
++        return 0
++    for row in rows:
++        job = ledger.snapshot(str(row["id"]))
++        extra = []
++        if job.get("wait"):
++            extra.append(f"waiting until {job['wait']['until']}")
++        if job.get("claim"):
++            extra.append("a run holds it")
++        if job["pending_steps"]:
++            extra.append(f"{len(job['pending_steps'])} step(s) left")
++        print(f"{job['job_id']}  [{job['status']}]  {job['title']}")
++        if job["next_step"]:
++            print(f"    next: {job['next_step']}")
++        if job.get("block_reason"):
++            print(f"    why:  {job['block_reason']}")
++        if extra:
++            print(f"    {', '.join(extra)}")
++    return 0
++
++
++def _cmd_doctor(args: argparse.Namespace) -> int:
++    checks = run_checks()
++    print(format_report(checks))
++    return 0 if overall(checks) != FAIL else 1
++
++
++def _cmd_resume(args: argparse.Namespace) -> int:
++    ledger = get_ledger()
++    job_id = str(args.job_id or "").strip()
++    if not job_id:
++        rows = ledger._db().execute(  # noqa: SLF001
++            "SELECT id FROM jobs WHERE status IN ('open','blocked','needs_owner') "
++            "ORDER BY updated_at DESC LIMIT 1"
++        ).fetchall()
++        if not rows:
++            print("No open job to resume.")
++            return 1
++        job_id = str(rows[0]["id"])
++    try:
++        job = ledger.snapshot(job_id)
++    except Exception as err:  # noqa: BLE001
++        print(f"No job {job_id}: {err}", file=sys.stderr)
++        return 1
++    print(f"{job['title']}  [{job['status']}]  {job['job_id']}")
++    print(f"goal: {job['goal']}")
++    for step in job["steps"]:
++        print(f"  {'[x]' if step['status'] == 'done' else '[ ]'} {step['seq']}. {step['text']}")
++    if job["next_step"]:
++        print(f"next: {job['next_step']}")
++    for question in job["questions"]:
++        state = f"answered: {question['answer']}" if question["answered"] else "waiting on you"
++        print(f"question {question['id']}: {question['text']} ({state})")
++    print("")
++    print(f'Paste this into the chat to continue: Continue job {job["job_id"]}')
++    return 0
++
++
++def register_cli(parser: argparse.ArgumentParser) -> None:
++    """Wire up ``hermes job-ledger ...``."""
++    subs = parser.add_subparsers(dest="job_ledger_command", required=False)
++    subs.add_parser("status", help="Open jobs, with the next step and anything waiting")
++    subs.add_parser("doctor", help="Plain-words check: will tasks keep running?")
++    p_resume = subs.add_parser("resume", help="Show a job and the line that continues it")
++    p_resume.add_argument("job_id", nargs="?", default=None, help="Job id (default: the most recent)")
++    parser.set_defaults(func=dispatch)
++
++
++def dispatch(args: argparse.Namespace) -> int:
++    sub = getattr(args, "job_ledger_command", None)
++    handler = {None: _cmd_status, "status": _cmd_status, "doctor": _cmd_doctor,
++               "resume": _cmd_resume}.get(sub)
++    if handler is None:
++        print(f"unknown subcommand: {sub}", file=sys.stderr)
++        return 2
++    return handler(args)
++
++
++__all__ = ["register_cli", "dispatch", "run_checks", "format_report", "overall", "Check"]
+diff --git a/plugins/job-ledger/install.sh b/plugins/job-ledger/install.sh
+new file mode 100755
+index 0000000..a8c2b7d
+--- /dev/null
++++ b/plugins/job-ledger/install.sh
+@@ -0,0 +1,136 @@
++#!/usr/bin/env bash
++# One command to put job-ledger on a Hermes box: files, plugin enable, the optional core
++# stop gate, the gateway service, and a plain-words doctor at the end.
++#
++#   ./install.sh                  # do everything it can
++#   ./install.sh --dry-run        # print the plan, change nothing
++#   ./install.sh --no-service     # skip the gateway service step
++#   ./install.sh --no-patch       # plugin only, no core change
++#
++# No Docker, no new package, no paid service. Safe to run twice.
++
++set -euo pipefail
++
++HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
++# Works from the unpacked tarball (plugin/ and patches/ beside this script) and from inside
++# the plugin directory itself (plugin.yaml beside it).
++if [ -f "$HERE/plugin/plugin.yaml" ]; then
++    PLUGIN_SRC="$HERE/plugin"
++    PATCH_DIR="$HERE/patches"
++elif [ -f "$HERE/plugin.yaml" ]; then
++    PLUGIN_SRC="$HERE"
++    PATCH_DIR="$HERE/patches"
++else
++    PLUGIN_SRC="$HERE/plugin"
++    PATCH_DIR="$HERE/patches"
++fi
++HERMES_HOME_DIR="${HERMES_HOME:-$HOME/.hermes}"
++PLUGIN_DEST="$HERMES_HOME_DIR/plugins/job-ledger"
++DRY_RUN=0
++DO_SERVICE=1
++DO_PATCH=1
++
++for arg in "$@"; do
++    case "$arg" in
++        --dry-run) DRY_RUN=1 ;;
++        --no-service) DO_SERVICE=0 ;;
++        --no-patch) DO_PATCH=0 ;;
++        -h|--help) sed -n '2,12p' "$0"; exit 0 ;;
++        *) printf 'unknown option: %s\n' "$arg" >&2; exit 2 ;;
++    esac
++done
++
++say() { printf '%s\n' "$*"; }
++run() {
++    if [ "$DRY_RUN" = 1 ]; then say "    would run: $*"; else "$@"; fi
++}
++
++say "job-ledger setup"
++say "  hermes home: $HERMES_HOME_DIR"
++say ""
++
++if [ ! -f "$PLUGIN_SRC/plugin.yaml" ]; then
++    say "The plugin files are not next to this script (expected $PLUGIN_SRC/plugin.yaml)."
++    say "Unpack the tarball first, then run install.sh from that folder."
++    exit 1
++fi
++
++say "1. Plugin files"
++run mkdir -p "$HERMES_HOME_DIR/plugins"
++run rm -rf "$PLUGIN_DEST"
++run cp -r "$PLUGIN_SRC" "$PLUGIN_DEST"
++say "    -> $PLUGIN_DEST"
++
++say "2. Enable it"
++if command -v hermes >/dev/null 2>&1; then
++    run hermes plugins enable job-ledger || say "    (enable failed; run: hermes plugins enable job-ledger)"
++else
++    say "    hermes is not on PATH here; enable it later with: hermes plugins enable job-ledger"
++fi
++
++say "3. Core stop gate (the part that stops a turn ending with work left)"
++if [ "$DO_PATCH" = 0 ]; then
++    say "    skipped (--no-patch)"
++else
++    if [ ! -d "$PATCH_DIR" ]; then
++        say "    skipped: no patches/ directory beside this script"
++        say "    the plugin works without it; the stop gate needs the patch series applied by hand"
++    else
++        checkout=""
++        for candidate in "$HERE" "$HERE/hermes-agent" "$HERMES_HOME_DIR/hermes-agent" "$PWD"; do
++            if [ -d "$candidate/.git" ] && [ -f "$candidate/agent/turn_stop_gates.py" ]; then
++                checkout="$candidate"; break
++            fi
++        done
++        if [ -z "$checkout" ]; then
++            say "    no Hermes checkout found near this script."
++            say "    apply by hand: git am $PATCH_DIR/0001-*.patch   (then 0002, 0003, 0004)"
++        elif grep -q "_pre_stop_nudge" "$checkout/agent/turn_stop_gates.py" 2>/dev/null; then
++            say "    already applied in $checkout"
++        else
++            say "    checkout: $checkout"
++            run git -C "$checkout" checkout -b aurotrone-job-ledger || say "    (branch exists; continuing on it)"
++            for patch in "$PATCH_DIR"/000*.patch; do
++                run git -C "$checkout" am "$patch" || {
++                    say "    patch conflict in $(basename "$patch")."
++                    say "    undo with: git -C $checkout am --abort"
++                    say "    then read the patch and apply it by hand."
++                    exit 1
++                }
++            done
++            say "    applied; restart Hermes for it to take effect"
++        fi
++    fi
++fi
++
++say "4. Gateway service (survives a reboot)"
++if [ "$DO_SERVICE" = 0 ]; then
++    say "    skipped (--no-service)"
++elif ! command -v systemctl >/dev/null 2>&1; then
++    say "    no systemd here; start it yourself: hermes gateway run"
++else
++    unit="$HERMES_HOME_DIR/../.config/systemd/user/hermes-gateway.service"
++    if [ -f "$unit" ]; then
++        say "    already installed"
++    elif command -v hermes >/dev/null 2>&1; then
++        run hermes gateway install || say "    (install failed; run: hermes gateway install)"
++    else
++        say "    install it later with: hermes gateway install"
++    fi
++    if command -v loginctl >/dev/null 2>&1; then
++        run loginctl enable-linger "$(id -un)" || say "    (linger needs root: sudo loginctl enable-linger $(id -un))"
++    fi
++fi
++
++say ""
++say "5. Doctor"
++if [ "$DRY_RUN" = 1 ]; then
++    say "    would run: hermes job-ledger doctor"
++elif command -v hermes >/dev/null 2>&1; then
++    hermes job-ledger doctor || true
++else
++    say "    hermes is not on PATH; run it later with: hermes job-ledger doctor"
++fi
++
++say ""
++say "Done. In chat: /job lists the work; 'check this again in 10 minutes' parks it."
+diff --git a/tests/plugins/test_job_ledger_cli.py b/tests/plugins/test_job_ledger_cli.py
+new file mode 100644
+index 0000000..b75acc2
+--- /dev/null
++++ b/tests/plugins/test_job_ledger_cli.py
+@@ -0,0 +1,84 @@
++"""Tests for the job-ledger CLI: doctor checks, report formatting, status and resume verbs."""
++
++from __future__ import annotations
++
++import importlib.util
++import sys
++import types
++from pathlib import Path
++
++import pytest
++
++REPO_ROOT = Path(__file__).resolve().parents[2]
++PLUGIN_DIR = REPO_ROOT / "plugins" / "job-ledger"
++
++
++def _load_package():
++    name = "hermes_plugins.job_ledger"
++    if name in sys.modules:
++        return sys.modules[name]
++    if "hermes_plugins" not in sys.modules:
++        namespace = types.ModuleType("hermes_plugins")
++        namespace.__path__ = []
++        sys.modules["hermes_plugins"] = namespace
++    spec = importlib.util.spec_from_file_location(
++        name, PLUGIN_DIR / "__init__.py", submodule_search_locations=[str(PLUGIN_DIR)]
++    )
++    module = importlib.util.module_from_spec(spec)
++    sys.modules[name] = module
++    spec.loader.exec_module(module)
++    return module
++
++
++@pytest.fixture()
++def plugin(tmp_path, monkeypatch):
++    monkeypatch.setenv("HERMES_HOME", str(tmp_path / ".hermes"))
++    module = _load_package()
++    module.store.reset_ledger()
++    yield module
++    module.store.reset_ledger()
++
++
++def _args(**kwargs):
++    return type("Args", (), kwargs)()
++
++
++def test_report_names_the_fix_for_a_failure(plugin):
++    cli = plugin.cli
++    report = cli.format_report([
++        cli.Check(cli.OK, "Job store", "/tmp/x"),
++        cli.Check(cli.FAIL, "Gateway service", "not installed", "hermes gateway install"),
++    ])
++    assert "[ok]   Job store: /tmp/x" in report
++    assert "[fail] Gateway service: not installed" in report
++    assert "fix: hermes gateway install" in report
++    assert cli.overall([cli.Check(cli.FAIL, "a", "b")]) == cli.FAIL
++
++
++def test_overall_takes_the_worst_level(plugin):
++    cli = plugin.cli
++    assert cli.overall([cli.Check(cli.OK, "a", "b"), cli.Check(cli.WARN, "c", "d")]) == cli.WARN
++    assert cli.overall([]) == cli.OK
++
++
++def test_doctor_fails_when_the_plugin_is_not_installed(plugin, tmp_path, capsys):
++    code = plugin.cli.dispatch(_args(job_ledger_command="doctor"))
++    out = capsys.readouterr().out
++    assert code == 1
++    assert "Plugin files" in out and "fix:" in out
++
++
++def test_status_and_resume_print_the_record(plugin, capsys):
++    ledger = plugin.store.get_ledger()
++    job = ledger.open_job("conv-1", "Book slot", "a booked slot", ["find a slot", "confirm"])
++    ledger.ask(job["job_id"], "Which card?")
++    assert plugin.cli.dispatch(_args(job_ledger_command="status")) == 0
++    assert job["job_id"] in capsys.readouterr().out
++    assert plugin.cli.dispatch(_args(job_ledger_command="resume", job_id=job["job_id"])) == 0
++    out = capsys.readouterr().out
++    assert "next: find a slot" in out
++    assert f"Continue job {job['job_id']}" in out
++
++
++def test_resume_with_no_open_job_exits_non_zero(plugin, capsys):
++    assert plugin.cli.dispatch(_args(job_ledger_command="resume", job_id=None)) == 1
+-- 
+2.34.1
+

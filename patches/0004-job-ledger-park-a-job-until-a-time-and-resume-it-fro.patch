@@ -1,0 +1,653 @@
+From 7794fc2659addda46c11b17159722b827e11541a Mon Sep 17 00:00:00 2001
+From: Aurotrone contributors <aurotrone@example.invalid>
+Date: Fri, 11 Dec 2026 20:24:13 +0530
+Subject: [PATCH 04/17] job-ledger: park a job until a time and resume it from
+ the existing scheduler
+
+Hermes already has the scheduler (ticks, locks, missed-run handling, interrupted-execution
+recovery, delivery). What it did not have is the link from a saved job to a run: a cron run
+starts in a fresh session with no chat context, so it could not resume work that spans hours
+or days.
+
+job_wait parks the job until a time ('in 45m', 'in 2h', an ISO stamp) and asks
+cron.jobs.create_job for one fire, with a self-contained prompt built from the record: goal,
+steps with done/TODO, next step, open questions, open routes, and the instruction to call
+job_resume first. If the scheduler cannot be imported or refuses the schedule, the tool still
+parks the job and hands back the prompt and schedule for the built-in cronjob tool, so the
+work is never silently lost.
+
+job_resume takes a 15-minute lease on the job, clears the wait, binds the run's session to the
+job's conversation so the record rides into later turns, and records the run. A second run
+cannot take a leased job; job_run_end records the outcome and releases it.
+
+A waiting job is not nudged: waiting is a state, not a failure.
+---
+ plugins/job-ledger/README.md              |  18 +++
+ plugins/job-ledger/ledger.py              | 113 ++++++++++++++++++
+ plugins/job-ledger/plugin.yaml            |   5 +-
+ plugins/job-ledger/schedule.py            |  97 +++++++++++++++
+ plugins/job-ledger/tools.py               | 119 ++++++++++++++++++-
+ tests/plugins/test_job_ledger_schedule.py | 138 ++++++++++++++++++++++
+ 6 files changed, 486 insertions(+), 4 deletions(-)
+ create mode 100644 plugins/job-ledger/schedule.py
+ create mode 100644 tests/plugins/test_job_ledger_schedule.py
+
+diff --git a/plugins/job-ledger/README.md b/plugins/job-ledger/README.md
+index 1380465..fbcb5ad 100644
+--- a/plugins/job-ledger/README.md
++++ b/plugins/job-ledger/README.md
+@@ -24,6 +24,8 @@ can answer "I couldn't" and end the turn.
+ | Compression remap | `post_compaction` hook | Keeps the job reachable after the session id rotates. |
+ | Routes and replanning | `job_plan`, `job_route` | The approaches for a step, in order. A dead end marks that route failed and names the next one; a failure is classified (dead page, rate limit, transient, auth) so the next try is a different kind of try. |
+ | Hard stop | `job_escalate`, `pre_tool_call` guard | A human-verification or signup wall stops the job, remembers the host, and blocks further network calls at it until the owner answers. |
++| Waiting | `job_wait` | Parks a job until a time ("in 45m", an ISO time) and asks the existing Hermes scheduler for one fire that resumes it. No sleeping, no polling loop, no dropped task. |
++| Scheduled resume | `job_resume`, `job_run_end` | The fired run takes the job's lease, binds itself to the job's conversation so the record is in context, and releases the lease when it ends. A second run cannot take a leased job. |
+ | Visibility | `/job` | Lists the open jobs for a person to read. |
+ 
+ ## Hard stops
+@@ -44,6 +46,22 @@ a puzzle to solve. The job stops:
+ The rule exists because a bot that "learns" to get past these walls will also sign up for
+ accounts nobody authorised. Signing up is the owner's decision, never a step the agent takes.
+ 
++## Waiting and the scheduler
++
++Hermes's cron already handles ticks, locks, missed runs, interrupted executions and delivery;
++this plugin adds only the link from a job to a run:
++
++- `job_wait` records the wait and asks `cron.jobs.create_job` for one fire (`repeat=1`). The
++  prompt it writes is self-contained: goal, steps with done/TODO, the next step, open
++  questions, open routes, and the instruction to call `job_resume` first.
++- If the scheduler cannot be imported or refuses the schedule, the tool still parks the job and
++  hands back the prompt and schedule to create with the built-in `cronjob` tool.
++- `job_resume` takes a 15-minute lease, clears the wait, binds the run's session to the job's
++  conversation (so the injected block appears in later turns of that run) and records the run.
++- `job_run_end` records the outcome and releases the lease.
++
++A waiting job is not nudged by the stop gate: waiting is a state, not a failure.
++
+ ## Requirements
+ 
+ - Hermes with the `pre_stop` hook. That hook is a small generic addition to the stop gates
+diff --git a/plugins/job-ledger/ledger.py b/plugins/job-ledger/ledger.py
+index a938993..6aed9a5 100644
+--- a/plugins/job-ledger/ledger.py
++++ b/plugins/job-ledger/ledger.py
+@@ -107,6 +107,26 @@ CREATE TABLE IF NOT EXISTS walls (
+     job_id TEXT NOT NULL DEFAULT '',
+     at REAL NOT NULL
+ );
++CREATE TABLE IF NOT EXISTS waits (
++    job_id TEXT PRIMARY KEY,
++    until_text TEXT NOT NULL DEFAULT '',
++    why TEXT NOT NULL DEFAULT '',
++    cron_job_id TEXT NOT NULL DEFAULT '',
++    created_at REAL NOT NULL
++);
++CREATE TABLE IF NOT EXISTS claims (
++    job_id TEXT PRIMARY KEY,
++    owner TEXT NOT NULL,
++    until REAL NOT NULL
++);
++CREATE TABLE IF NOT EXISTS runs (
++    id INTEGER PRIMARY KEY AUTOINCREMENT,
++    job_id TEXT NOT NULL,
++    source TEXT NOT NULL,
++    outcome TEXT NOT NULL DEFAULT '',
++    note TEXT NOT NULL DEFAULT '',
++    at REAL NOT NULL
++);
+ CREATE TABLE IF NOT EXISTS session_alias (
+     session_id TEXT PRIMARY KEY,
+     conversation_id TEXT NOT NULL
+@@ -241,6 +261,7 @@ class JobLedger:
+         ]
+         return {
+             "job_id": str(job["id"]),
++            "conversation_id": str(job["conversation_id"]),
+             "title": str(job["title"]),
+             "goal": str(job["goal"]),
+             "status": str(job["status"]),
+@@ -250,6 +271,9 @@ class JobLedger:
+             "pending_steps": [s["text"] for s in steps if s["status"] == "pending"],
+             "questions": questions,
+             "routes": self.routes(job_id),
++            "wait": self.wait_for(job_id),
++            "claim": self.claim_for(job_id),
++            "runs": self.recent_runs(job_id),
+             "attempts": self._attempt_summary(job_id),
+             "updated_at": float(job["updated_at"]),
+         }
+@@ -603,6 +627,89 @@ class JobLedger:
+         self._db().commit()
+         return {"host": host, "cleared": True, "job": self.snapshot(job_id)}
+ 
++
++    # -- waiting on a clock, and the lease a scheduled run takes -------------
++
++    def set_wait(
++        self, job_id: str, until_text: str, why: str = "", cron_job_id: str = "",
++    ) -> Dict[str, Any]:
++        """Park a job until a time. The scheduler fires the resume; this is the record of it."""
++        job = self._job_row(job_id)
++        if str(job["status"]) in _TERMINAL:
++            raise LedgerError(f"Job {job_id} is already {job['status']}.")
++        until_text = _clean(until_text, 80)
++        if not until_text:
++            raise LedgerError("Say when to resume, e.g. 'in 45m' or an ISO time.")
++        db = self._db()
++        db.execute(
++            "INSERT INTO waits (job_id, until_text, why, cron_job_id, created_at) "
++            "VALUES (?, ?, ?, ?, ?) ON CONFLICT(job_id) DO UPDATE SET until_text=excluded.until_text, "
++            "why=excluded.why, cron_job_id=excluded.cron_job_id, created_at=excluded.created_at",
++            (job_id, until_text, _clean(why, MAX_NOTE_CHARS), _clean(cron_job_id, 120), self._now()),
++        )
++        db.execute("UPDATE jobs SET updated_at = ? WHERE id = ?", (self._now(), job_id))
++        return self.snapshot(job_id)
++
++    def wait_for(self, job_id: str) -> Optional[Dict[str, Any]]:
++        row = self._db().execute("SELECT * FROM waits WHERE job_id = ?", (job_id,)).fetchone()
++        if row is None:
++            return None
++        return {"until": str(row["until_text"]), "why": str(row["why"]),
++                "cron_job_id": str(row["cron_job_id"]), "created_at": float(row["created_at"])}
++
++    def clear_wait(self, job_id: str) -> None:
++        self._db().execute("DELETE FROM waits WHERE job_id = ?", (job_id,))
++        self._db().commit()
++
++    def claim(self, job_id: str, owner: str, ttl_seconds: int = 900) -> bool:
++        """Take the job's lease for a run. False when another live run holds it."""
++        self._job_row(job_id)
++        owner = _clean(owner, 120) or f"run-{uuid.uuid4().hex[:8]}"
++        now = self._now()
++        db = self._db()
++        row = db.execute("SELECT owner, until FROM claims WHERE job_id = ?", (job_id,)).fetchone()
++        if row is not None and float(row["until"]) > now and str(row["owner"]) != owner:
++            return False
++        db.execute(
++            "INSERT INTO claims (job_id, owner, until) VALUES (?, ?, ?) "
++            "ON CONFLICT(job_id) DO UPDATE SET owner=excluded.owner, until=excluded.until",
++            (job_id, owner, now + max(60, int(ttl_seconds))),
++        )
++        db.commit()
++        return True
++
++    def release(self, job_id: str, owner: str = "") -> None:
++        db = self._db()
++        if owner:
++            db.execute("DELETE FROM claims WHERE job_id = ? AND owner = ?", (job_id, _clean(owner, 120)))
++        else:
++            db.execute("DELETE FROM claims WHERE job_id = ?", (job_id,))
++        db.commit()
++
++    def claim_for(self, job_id: str) -> Optional[Dict[str, Any]]:
++        row = self._db().execute("SELECT owner, until FROM claims WHERE job_id = ?", (job_id,)).fetchone()
++        if row is None or float(row["until"]) <= self._now():
++            return None
++        return {"owner": str(row["owner"]), "until": float(row["until"])}
++
++    def record_run(self, job_id: str, source: str, outcome: str, note: str = "") -> Dict[str, Any]:
++        db = self._db()
++        db.execute(
++            "INSERT INTO runs (job_id, source, outcome, note, at) VALUES (?, ?, ?, ?, ?)",
++            (job_id, _clean(source, 40) or "cron", _clean(outcome, 40), _clean(note, MAX_NOTE_CHARS), self._now()),
++        )
++        db.execute("UPDATE jobs SET updated_at = ? WHERE id = ?", (self._now(), job_id))
++        db.commit()
++        return {"runs": self.recent_runs(job_id)}
++
++    def recent_runs(self, job_id: str, limit: int = 3) -> List[Dict[str, Any]]:
++        rows = self._db().execute(
++            "SELECT source, outcome, note, at FROM runs WHERE job_id = ? ORDER BY id DESC LIMIT ?",
++            (job_id, max(1, int(limit))),
++        ).fetchall()
++        return [{"source": str(r["source"]), "outcome": str(r["outcome"]),
++                 "note": str(r["note"]), "at": float(r["at"])} for r in rows]
++
+     # -- prompt rendering ----------------------------------------------
+ 
+     def render_for_prompt(self, conversation_id: str) -> Optional[str]:
+@@ -626,6 +733,10 @@ class JobLedger:
+             lines.append(f"Blocked: {job['block_reason']}")
+         if job["status"] == "needs_owner":
+             lines.insert(1, HARD_STOP_BANNER.format(job_id=job["job_id"], reason=job["block_reason"]))
++        if job.get("wait"):
++            lines.append(f"Waiting until {job['wait']['until']} to resume" + (f": {job['wait']['why']}" if job["wait"]["why"] else ""))
++        if job.get("claim"):
++            lines.append(f"A run holds this job's lease until {int(job['claim']['until'])}")
+         routes = job.get("routes") or []
+         if routes:
+             marks = ", ".join(f"{r['name']} [{r['status']}]" for r in routes[:MAX_ROUTES])
+@@ -664,6 +775,8 @@ class JobLedger:
+             return None
+         if job["status"] in ("blocked", "needs_owner"):
+             return None
++        if job.get("wait") and not job.get("claim"):
++            return None
+         pending = job["pending_steps"]
+         if not pending and job["next_step"]:
+             pending = [job["next_step"]]
+diff --git a/plugins/job-ledger/plugin.yaml b/plugins/job-ledger/plugin.yaml
+index ef87ae9..9ff3dfc 100644
+--- a/plugins/job-ledger/plugin.yaml
++++ b/plugins/job-ledger/plugin.yaml
+@@ -1,6 +1,6 @@
+ name: job-ledger
+ version: "0.1.0"
+-description: "Durable jobs for chat work: the goal, steps, routes, next step, questions asked and answered, and every attempt are saved to disk and injected into each turn. A stop gate keeps a turn alive while steps remain, a planner moves a dead route to the next one, a human-verification or signup wall stops the run and hands it to the owner, a completion gate refuses 'done' without evidence, and a blocker needs two real attempts. Survives restarts, /new and context compression."
++description: "Durable jobs for chat work, with routes, hard stops and a scheduler bridge: the goal, steps, routes, next step, questions asked and answered, and every attempt are saved to disk and injected into each turn. A stop gate keeps a turn alive while steps remain, a planner moves a dead route to the next one, a human-verification or signup wall stops the run and hands it to the owner, a completion gate refuses 'done' without evidence, and a blocker needs two real attempts. Survives restarts, /new and context compression."
+ author: "Aurotrone contributors — MIT"
+ requires_hermes: ">=0.19"
+ provides_tools:
+@@ -15,6 +15,9 @@ provides_tools:
+   - job_route
+   - job_escalate
+   - job_clear_wall
++  - job_wait
++  - job_resume
++  - job_run_end
+ provides_hooks:
+   - pre_llm_call
+   - pre_tool_call
+diff --git a/plugins/job-ledger/schedule.py b/plugins/job-ledger/schedule.py
+new file mode 100644
+index 0000000..259b0bc
+--- /dev/null
++++ b/plugins/job-ledger/schedule.py
+@@ -0,0 +1,97 @@
++"""The bridge to Hermes's scheduler: turn a waiting job into a one-shot cron run.
++
++Hermes already has the scheduler — ticks, locks, missed-run handling, interrupted-execution
++recovery, delivery. Nothing here duplicates it. What was missing is the link in the other
++direction: a scheduled run starts in a fresh session with no chat context, so it could not
++resume a *job*. This module builds the self-contained prompt, normalises the wait, and asks
++the existing scheduler for one fire.
++
++Pure functions for the parsing and the prompt (testable), one guarded import for the create.
++"""
++
++from __future__ import annotations
++
++import re
++from typing import Any, Dict, Optional, Tuple
++
++_DURATION = re.compile(r"^\s*in\s+(\d+)\s*(m|min|mins|minute|minutes|h|hr|hrs|hour|hours|d|day|days)\s*$", re.I)
++_ISO = re.compile(r"^\s*(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(:\d{2})?)\s*$")
++_UNIT = {"m": "m", "min": "m", "mins": "m", "minute": "m", "minutes": "m",
++         "h": "h", "hr": "h", "hrs": "h", "hour": "h", "hours": "h",
++         "d": "d", "day": "d", "days": "d"}
++
++
++def cron_schedule_for(wait: str) -> Optional[str]:
++    """A schedule string the cron tool accepts, or None when the wait cannot be read.
++
++    Durations become ``in 45m`` (the scheduler resolves them against its own clock), an
++    absolute local time stays as it is.
++    """
++    text = str(wait or "").strip()
++    if not text:
++        return None
++    match = _DURATION.match(text)
++    if match:
++        amount, unit = int(match.group(1)), _UNIT[match.group(2).lower()]
++        if amount <= 0:
++            return None
++        return f"in {amount}{unit}"
++    match = _ISO.match(text)
++    if match:
++        return match.group(1).replace(" ", "T")
++    return None
++
++
++def build_resume_prompt(job: Dict[str, Any]) -> str:
++    """The self-contained prompt for the scheduled run that resumes this job."""
++    lines = [
++        f"[Resume saved job {job['job_id']}] {job['title']}",
++        "",
++        f"Goal: {job['goal']}",
++    ]
++    steps = job.get("steps") or []
++    if steps:
++        marks = "; ".join(
++            f"{s['seq']}. {'done' if s['status'] == 'done' else 'TODO'} {s['text']}" for s in steps[:40]
++        )
++        lines.append(f"Steps: {marks}")
++    if job.get("next_step"):
++        lines.append(f"Next step: {job['next_step']}")
++    open_questions = [q for q in (job.get("questions") or []) if not q.get("answered")]
++    for question in open_questions:
++        lines.append(f"Waiting on the owner ({question['id']}): {question['text']} — do not ask it again.")
++    routes = [r for r in (job.get("routes") or []) if r.get("status") != "worked"]
++    if routes:
++        lines.append("Routes still open: " + ", ".join(r["name"] for r in routes[:8]))
++    lines += [
++        "",
++        f"First call job_resume with job_id \"{job['job_id']}\". It returns the full record and takes "
++        "the job's lease; if it says another run is working this job, reply with one line and stop.",
++        "Then continue from the next step. Do not repeat steps marked done, do not ask a question "
++        "that already has an answer, and if a page asks for a human check, stop and tell the owner "
++        "with job_escalate instead of finding another way.",
++    ]
++    return "\n".join(lines)
++
++
++def create_one_shot(prompt: str, schedule: str, name: str = "") -> Tuple[bool, str]:
++    """Ask Hermes's scheduler for one fire. (ok, cron job id or error text).
++
++    Guarded on purpose: a plugin must keep working if the scheduler module moves, so a failed
++    import returns the reason instead of raising.
++    """
++    try:
++        from cron.jobs import create_job  # type: ignore
++    except Exception as err:  # noqa: BLE001 - any import problem degrades to the fallback
++        return False, f"scheduler unavailable ({type(err).__name__}: {err})"
++    try:
++        job = create_job(prompt=prompt, schedule=schedule, name=name or None, repeat=1)
++    except Exception as err:  # noqa: BLE001 - a bad schedule must not take the turn down
++        return False, f"scheduler refused the job ({type(err).__name__}: {err})"
++    if isinstance(job, dict):
++        job_id = str(job.get("id") or job.get("job_id") or "")
++        return (True, job_id) if job_id else (True, "created")
++    return True, "created"
++
++
++__all__ = ["cron_schedule_for", "build_resume_prompt", "create_one_shot"]
+diff --git a/plugins/job-ledger/tools.py b/plugins/job-ledger/tools.py
+index a6bc1d4..d21e691 100644
+--- a/plugins/job-ledger/tools.py
++++ b/plugins/job-ledger/tools.py
+@@ -9,6 +9,7 @@ from __future__ import annotations
+ 
+ from typing import Any, Dict, List, Optional
+ 
++from . import schedule as _schedule
+ from .ledger import LedgerError, dump
+ from .store import get_ledger
+ 
+@@ -192,6 +193,79 @@ def job_clear_wall(args: Dict[str, Any], **kwargs: Any) -> str:
+     return dump(result)
+ 
+ 
++def job_wait(args: Dict[str, Any], **kwargs: Any) -> str:
++    """Park the job until a time, and ask the scheduler for the one fire that resumes it."""
++    conversation_id = _conversation(kwargs)
++    ledger = get_ledger()
++    try:
++        job_id = _job_id(args, conversation_id)
++        until = str(args.get("until") or "")
++        schedule_text = _schedule.cron_schedule_for(until)
++        if schedule_text is None:
++            return _fail(
++                "I could not read that time. Use a duration like 'in 45m' or an ISO time like "
++                "'2026-12-12T09:00:00'."
++            )
++        job = ledger.snapshot(job_id)
++        prompt = _schedule.build_resume_prompt(job)
++        ok, detail = _schedule.create_one_shot(
++            prompt, schedule_text, name=f"job {job_id}: {job['title']}"[:80]
++        )
++        job = ledger.set_wait(job_id, until, str(args.get("why") or ""), detail if ok else "")
++    except LedgerError as err:
++        return _fail(str(err))
++    if ok:
++        return dump({"job": job, "scheduled": True, "cron_job_id": detail,
++                     "note": "Parked. The scheduler will resume this job; do not keep trying now."})
++    return dump({
++        "job": job,
++        "scheduled": False,
++        "scheduler_error": detail,
++        "prompt": prompt,
++        "schedule": schedule_text,
++        "note": "The scheduler could not take it. Create the one-shot yourself with the cronjob "
++                "tool using this prompt and schedule, then stop working the job.",
++    })
++
++
++def job_resume(args: Dict[str, Any], **kwargs: Any) -> str:
++    """A scheduled run picks the job up: take the lease, bind the conversation, return the record."""
++    conversation_id = _conversation(kwargs)
++    ledger = get_ledger()
++    owner = str(kwargs.get("session_id") or "") or "scheduled-run"
++    try:
++        job_id = _job_id(args, conversation_id)
++        if not ledger.claim(job_id, owner, ttl_seconds=int(args.get("lease_seconds") or 900)):
++            return dump({
++                "claimed": False,
++                "note": "Another run holds this job's lease. Do not work it; reply with one line and stop.",
++            })
++        job = ledger.snapshot(job_id)
++        ledger.bind_session(str(kwargs.get("session_id") or ""), job["conversation_id"])
++        ledger.clear_wait(job_id)
++        ledger.record_run(job_id, source="cron", outcome="started", note=str(args.get("why") or ""))
++        job = ledger.snapshot(job_id)
++    except LedgerError as err:
++        return _fail(str(err))
++    return dump({"claimed": True, "job": job,
++                 "note": "Lease taken. Continue from the next step; close it with job_finish or park it."})
++
++
++def job_run_end(args: Dict[str, Any], **kwargs: Any) -> str:
++    conversation_id = _conversation(kwargs)
++    ledger = get_ledger()
++    owner = str(kwargs.get("session_id") or "") or "scheduled-run"
++    try:
++        job_id = _job_id(args, conversation_id)
++        ledger.record_run(job_id, source=str(args.get("source") or "cron"),
++                          outcome=str(args.get("outcome") or "finished"),
++                          note=str(args.get("note") or ""))
++        ledger.release(job_id, owner)
++    except LedgerError as err:
++        return _fail(str(err))
++    return dump({"released": True})
++
++
+ def _schema(name: str, description: str, properties: Dict[str, Any], required: List[str]) -> Dict[str, Any]:
+     parameters: Dict[str, Any] = {"type": "object", "properties": properties}
+     if required:
+@@ -342,7 +416,7 @@ SCHEMAS["job_escalate"] = _schema(
+     ["kind", "detail"],
+ )
+ 
+-SCHEMAS["job_clear_wall"] = _schema(
++SCHEMAS["job_clear_wall", "job_wait", "job_resume", "job_run_end"] = _schema(
+     "job_clear_wall",
+     "Clear a recorded wall for a host, after the owner has answered on this job. Refused until "
+     "there is an answer from them.",
+@@ -356,9 +430,48 @@ SCHEMAS["job_clear_wall"] = _schema(
+ HANDLERS["job_plan"] = job_plan
+ HANDLERS["job_route"] = job_route
+ HANDLERS["job_escalate"] = job_escalate
+-HANDLERS["job_clear_wall"] = job_clear_wall
++HANDLERS["job_clear_wall", "job_wait", "job_resume", "job_run_end"] = job_clear_wall
++
++SCHEMAS["job_wait"] = _schema(
++    "job_wait",
++    "Park the job until a time and let the scheduler resume it: a retry after a cooldown, a "
++    "booking window that opens tomorrow, a reply you are waiting for. Use it instead of sleeping, "
++    "polling in a loop, or ending the task.",
++    {
++        "job_id": _JOB_ID,
++        "until": {"type": "string", "description": "When to resume: 'in 45m', 'in 2h', or an ISO time."},
++        "why": {"type": "string", "description": "One line on what happens then."},
++    },
++    ["until"],
++)
++
++SCHEMAS["job_resume"] = _schema(
++    "job_resume",
++    "Pick up a saved job at the start of a scheduled run: takes the job's lease and returns the "
++    "full record. Refused when another run already holds it.",
++    {
++        "job_id": {"type": "string", "description": "Job id from the resume prompt."},
++        "lease_seconds": {"type": "integer", "description": "How long this run holds the job. Default 900."},
++    },
++    ["job_id"],
++)
++
++SCHEMAS["job_run_end"] = _schema(
++    "job_run_end",
++    "Close out a scheduled run: record how it ended and release the job's lease.",
++    {
++        "job_id": _JOB_ID,
++        "outcome": {"type": "string", "description": "finished, blocked, waiting or failed."},
++        "note": {"type": "string", "description": "One line on what happened."},
++    },
++    [],
++)
++
++HANDLERS["job_wait"] = job_wait
++HANDLERS["job_resume"] = job_resume
++HANDLERS["job_run_end"] = job_run_end
+ 
+ 
+ __all__ = ["SCHEMAS", "HANDLERS", "job_open", "job_status", "job_update", "job_ask",
+            "job_answer", "job_block", "job_finish", "job_plan", "job_route", "job_escalate",
+-           "job_clear_wall"]
++           "job_clear_wall", "job_wait", "job_resume", "job_run_end"]
+diff --git a/tests/plugins/test_job_ledger_schedule.py b/tests/plugins/test_job_ledger_schedule.py
+new file mode 100644
+index 0000000..4367635
+--- /dev/null
++++ b/tests/plugins/test_job_ledger_schedule.py
+@@ -0,0 +1,138 @@
++"""Tests for the scheduler bridge: wait parsing, the resume prompt, leases.
++
++Loaded the same way as the other job-ledger tests (the plugin directory has a hyphen).
++"""
++
++from __future__ import annotations
++
++import importlib.util
++import json
++import sys
++import types
++from pathlib import Path
++
++import pytest
++
++REPO_ROOT = Path(__file__).resolve().parents[2]
++PLUGIN_DIR = REPO_ROOT / "plugins" / "job-ledger"
++
++
++def _load_package():
++    name = "hermes_plugins.job_ledger"
++    if name in sys.modules:
++        return sys.modules[name]
++    if "hermes_plugins" not in sys.modules:
++        namespace = types.ModuleType("hermes_plugins")
++        namespace.__path__ = []
++        sys.modules["hermes_plugins"] = namespace
++    spec = importlib.util.spec_from_file_location(
++        name, PLUGIN_DIR / "__init__.py", submodule_search_locations=[str(PLUGIN_DIR)]
++    )
++    module = importlib.util.module_from_spec(spec)
++    sys.modules[name] = module
++    spec.loader.exec_module(module)
++    return module
++
++
++@pytest.fixture()
++def plugin(tmp_path, monkeypatch):
++    monkeypatch.setenv("HERMES_HOME", str(tmp_path / ".hermes"))
++    module = _load_package()
++    module.store.reset_ledger()
++    yield module
++    module.store.reset_ledger()
++
++
++@pytest.fixture()
++def ledger(plugin):
++    return plugin.store.get_ledger()
++
++
++@pytest.mark.parametrize(
++    "text,expected",
++    [
++        ("in 45m", "in 45m"),
++        ("in 2 hours", "in 2h"),
++        ("in 1 day", "in 1d"),
++        ("2026-12-12T09:00:00", "2026-12-12T09:00:00"),
++        ("2026-12-12 09:00", "2026-12-12T09:00"),
++        ("tomorrow morning", None),
++        ("in 0m", None),
++        ("", None),
++    ],
++)
++def test_cron_schedule_parsing(plugin, text, expected):
++    assert plugin.schedule.cron_schedule_for(text) == expected
++
++
++def test_the_resume_prompt_is_self_contained(plugin, ledger):
++    job = ledger.open_job("conv-1", "Book slot", "a booked slot", ["find a slot", "confirm"])
++    asked = ledger.ask(job["job_id"], "Which card?")
++    prompt = plugin.schedule.build_resume_prompt(ledger.snapshot(job["job_id"]))
++    assert job["job_id"] in prompt
++    assert "Next step: find a slot" in prompt
++    assert asked["question_id"] in prompt and "do not ask it again" in prompt
++    assert "job_resume" in prompt
++    assert "job_escalate" in prompt
++
++
++def test_waiting_parks_the_job_and_stops_the_nudge(plugin, ledger):
++    job = ledger.open_job("conv-2", "Book", "booked", ["a", "b"])
++    result = json.loads(plugin.tools.job_wait(
++        {"job_id": job["job_id"], "until": "in 30m", "why": "cooldown"}, conversation_id="conv-2"
++    ))
++    assert result["schedule"] == "in 30m"
++    assert ledger.snapshot(job["job_id"])["wait"]["until"] == "in 30m"
++    assert ledger.stop_nudge("conv-2") is None
++
++
++def test_an_unreadable_time_is_refused_with_the_expected_shape(plugin, ledger):
++    job = ledger.open_job("conv-3", "Book", "booked", ["a"])
++    result = json.loads(plugin.tools.job_wait(
++        {"job_id": job["job_id"], "until": "sometime soon"}, conversation_id="conv-3"
++    ))
++    assert "error" in result and "in 45m" in result["error"]
++
++
++def test_resume_takes_the_lease_and_binds_the_run(plugin, ledger):
++    job = ledger.open_job("conv-4", "Book", "booked", ["a", "b"])
++    ledger.set_wait(job["job_id"], "in 30m")
++    resumed = json.loads(plugin.tools.job_resume(
++        {"job_id": job["job_id"]}, session_id="cron-1", conversation_id="cron-conv"
++    ))
++    assert resumed["claimed"] is True
++    assert resumed["job"]["wait"] is None
++    assert ledger.conversation_for("cron-1") == "conv-4"
++    assert ledger.claim_for(job["job_id"]) is not None
++
++
++def test_a_second_run_cannot_take_a_leased_job(plugin, ledger):
++    job = ledger.open_job("conv-5", "Book", "booked", ["a"])
++    ledger.claim(job["job_id"], "run-1", ttl_seconds=600)
++    second = json.loads(plugin.tools.job_resume(
++        {"job_id": job["job_id"]}, session_id="run-2", conversation_id="cron-2"
++    ))
++    assert second["claimed"] is False
++    assert "lease" in second["note"]
++
++
++def test_run_end_releases_the_lease_and_is_recorded(plugin, ledger):
++    job = ledger.open_job("conv-6", "Book", "booked", ["a"])
++    ledger.claim(job["job_id"], "run-1", ttl_seconds=600)
++    json.loads(plugin.tools.job_run_end(
++        {"job_id": job["job_id"], "outcome": "blocked", "note": "site down"}, session_id="run-1"
++    ))
++    assert ledger.claim_for(job["job_id"]) is None
++    assert ledger.snapshot(job["job_id"])["runs"][0]["outcome"] == "blocked"
++
++
++def test_the_scheduler_fallback_hands_over_a_prompt(plugin, ledger):
++    """With no importable scheduler the tool must still park the job and return what to create."""
++    job = ledger.open_job("conv-7", "Book", "booked", ["a"])
++    plugin.schedule.create_one_shot = lambda prompt, schedule, name="": (False, "no scheduler here")
++    result = json.loads(plugin.tools.job_wait(
++        {"job_id": job["job_id"], "until": "in 15m"}, conversation_id="conv-7"
++    ))
++    assert result["scheduled"] is False
++    assert "cronjob" in result["note"]
++    assert job["job_id"] in result["prompt"]
+-- 
+2.34.1
+

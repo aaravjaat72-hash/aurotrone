@@ -1,0 +1,28 @@
+name: job-ledger
+version: "0.1.0"
+description: "Durable jobs for chat work, with routes, hard stops and a scheduler bridge: the goal, steps, routes, next step, questions asked and answered, and every attempt are saved to disk and injected into each turn. A stop gate keeps a turn alive while steps remain, a planner moves a dead route to the next one, a human-verification or signup wall stops the run and hands it to the owner, a completion gate refuses 'done' without evidence, and a blocker needs two real attempts. Survives restarts, /new and context compression."
+author: "Aurotrone contributors — MIT"
+requires_hermes: ">=0.19"
+provides_tools:
+  - job_open
+  - job_status
+  - job_update
+  - job_ask
+  - job_answer
+  - job_block
+  - job_finish
+  - job_plan
+  - job_route
+  - job_escalate
+  - job_clear_wall
+  - job_wait
+  - job_resume
+  - job_run_end
+  - job_takeover
+  - job_takeover_done
+provides_hooks:
+  - pre_llm_call
+  - pre_tool_call
+  - post_tool_call
+  - pre_stop
+  - post_compaction

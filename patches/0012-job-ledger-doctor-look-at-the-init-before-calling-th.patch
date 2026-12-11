@@ -1,0 +1,99 @@
+From 0a61720ea85cc1f78c4120264aee50af4e936b77 Mon Sep 17 00:00:00 2001
+From: Aurotrone contributors <aurotrone@example.invalid>
+Date: Fri, 11 Dec 2026 20:24:13 +0530
+Subject: [PATCH 12/17] job-ledger doctor: look at the init before calling the
+ gateway broken
+
+On a box with tini as PID 1 the doctor checked for a systemd user unit and
+printed '[fail] Gateway service: not installed', which is a healthy box and
+teaches people to ignore the doctor.
+
+It now checks what PID 1 is. With no systemd it reports whether a hermes
+gateway process is running and prints the keepalive loop as the fix, so the
+line is ok when the agent is up and warn when it is down, never fail.
+---
+ plugins/job-ledger/cli.py            | 39 ++++++++++++++++++++++++----
+ tests/plugins/test_job_ledger_cli.py | 17 ++++++++++++
+ 2 files changed, 51 insertions(+), 5 deletions(-)
+
+diff --git a/plugins/job-ledger/cli.py b/plugins/job-ledger/cli.py
+index f7dd5fb..4e71cd0 100644
+--- a/plugins/job-ledger/cli.py
++++ b/plugins/job-ledger/cli.py
+@@ -86,14 +86,43 @@ def check_ledger(home: Path) -> Check:
+     return Check(OK, "Job store", str(path))
+ 
+ 
++KEEPALIVE = ("nohup sh -c 'while true; do hermes gateway run; sleep 5; done' "
++             ">> ~/.hermes/gateway.log 2>&1 &")
++
++
++def pid1_is_systemd() -> bool:
++    """True when systemd is PID 1, which is the only case where a user unit can run."""
++    try:
++        return Path("/proc/1/comm").read_text(encoding="utf-8").strip() == "systemd"
++    except Exception:
++        return bool(shutil.which("systemctl")) and _systemd_user_available()
++
++
++def keepalive_running() -> bool:
++    """True when a hermes gateway process is up, however it was started."""
++    for entry in Path("/proc").iterdir():
++        if not entry.name.isdigit():
++            continue
++        try:
++            cmd = (entry / "cmdline").read_bytes().replace(b"\x00", b" ").decode("utf-8", "replace")
++        except Exception:
++            continue
++        if "hermes" in cmd and "gateway" in cmd and "run" in cmd:
++            return True
++    return False
++
++
+ def check_service(home: Path) -> Check:
+     unit = home.parent / ".config" / "systemd" / "user" / "hermes-gateway.service"
++    if not pid1_is_systemd():
++        # No systemd as PID 1 (tini in a container, for example): there is no unit to install and
++        # no boot hook, so the question is only whether the keepalive loop is up right now.
++        note = "no systemd on this box (PID 1 is not systemd), so nothing starts it at boot"
++        if keepalive_running():
++            return Check(OK, "Gateway", "running under a keepalive loop; " + note)
++        return Check(WARN, "Gateway", "not running; " + note, KEEPALIVE)
+     if not shutil.which("systemctl") or not _systemd_user_available():
+-        return Check(
+-            WARN, "Gateway", "no user systemd here (container or tini as PID 1): nothing starts it at boot",
+-            "keep it up with: nohup sh -c 'while true; do hermes gateway run; sleep 5; done' "
+-            ">> ~/.hermes/gateway.log 2>&1 &",
+-        )
++        return Check(WARN, "Gateway", "systemctl is here but no user bus answers; " + KEEPALIVE)
+     if not unit.exists():
+         return Check(FAIL, "Gateway service", "hermes-gateway.service is not installed",
+                      "hermes gateway install")
+diff --git a/tests/plugins/test_job_ledger_cli.py b/tests/plugins/test_job_ledger_cli.py
+index b75acc2..5eca7d8 100644
+--- a/tests/plugins/test_job_ledger_cli.py
++++ b/tests/plugins/test_job_ledger_cli.py
+@@ -82,3 +82,20 @@ def test_status_and_resume_print_the_record(plugin, capsys):
+ 
+ def test_resume_with_no_open_job_exits_non_zero(plugin, capsys):
+     assert plugin.cli.dispatch(_args(job_ledger_command="resume", job_id=None)) == 1
++
++
++def test_service_check_follows_the_init_on_the_box(plugin, tmp_path, monkeypatch):
++    """On a box with no systemd the doctor looks at the keepalive loop, not at a unit."""
++    cli = plugin.cli
++    home = tmp_path / ".hermes"
++    monkeypatch.setattr(cli, "pid1_is_systemd", lambda: False)
++
++    monkeypatch.setattr(cli, "keepalive_running", lambda: False)
++    down = cli.check_service(home)
++    assert down.level == cli.WARN, down
++    assert "systemd" in down.detail
++    assert "gateway run" in down.fix
++
++    monkeypatch.setattr(cli, "keepalive_running", lambda: True)
++    up = cli.check_service(home)
++    assert up.level == cli.OK, up
+-- 
+2.34.1
+

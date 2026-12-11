@@ -1,0 +1,128 @@
+From 3e0538676cc84c23c1f81692b9c5ba8d22c0031a Mon Sep 17 00:00:00 2001
+From: Aurotrone contributors <aurotrone@example.invalid>
+Date: Fri, 11 Dec 2026 20:24:13 +0530
+Subject: [PATCH 08/17] quickstart: put the free key the owner already has
+ first, and say 'no card' plainly
+
+The owner already has a free NVIDIA NIM key and will reach for it first, so NVIDIA NIM leads the
+free list instead of sitting in the middle. Every free hint now says 'no card needed' in the
+same words, next to the link where the key comes from, because that is the constraint the
+choice has to survive: nothing in this path may need a card.
+---
+ plugins/quickstart/README.md    |  8 ++++---
+ plugins/quickstart/providers.py | 37 +++++++++++++++++----------------
+ 2 files changed, 24 insertions(+), 21 deletions(-)
+
+diff --git a/plugins/quickstart/README.md b/plugins/quickstart/README.md
+index 19e6b02..4769e8f 100644
+--- a/plugins/quickstart/README.md
++++ b/plugins/quickstart/README.md
+@@ -36,12 +36,14 @@ hermes quickstart --non-interactive --key ... --phone +91...
+ 
+ | Provider | Key shape | Free? |
+ |---|---|---|
+-| OpenRouter | `sk-or-` | free models, no card |
+-| NVIDIA NIM | `nvapi-` | free developer credits |
+-| Hugging Face | `hf_` | free monthly credits |
++| NVIDIA NIM | `nvapi-` | free API key, no card needed (listed first: it is the key the owner already has) |
++| OpenRouter | `sk-or-` | free models, no card needed |
++| Hugging Face | `hf_` | free monthly credits, no card needed |
+ | Anthropic | `sk-ant-` | paid, card required |
+ | OpenAI | `sk-` / `sk-proj-` | paid, card required |
+ 
++Google AI Studio and Groq are recognised by key shape but are not offered: see below.
++
+ Google AI Studio and Groq keys are recognised but not offered: Hermes has no built-in provider
+ id for them here, so quickstart refuses them rather than writing a model that would not
+ resolve. Add them with `hermes model -> custom`.
+diff --git a/plugins/quickstart/providers.py b/plugins/quickstart/providers.py
+index a7bd547..c6d03b1 100644
+--- a/plugins/quickstart/providers.py
++++ b/plugins/quickstart/providers.py
+@@ -44,6 +44,20 @@ class Provider:
+ 
+ 
+ PROVIDERS: Tuple[Provider, ...] = (
++    Provider(
++        id="nvidia",
++        label="NVIDIA NIM",
++        env_var="NVIDIA_API_KEY",
++        prefixes=("nvapi-",),
++        probe_url="https://integrate.api.nvidia.com/v1/models",
++        probe_headers=(("Authorization", "Bearer {key}"),),
++        models_path=("data",),
++        free_hint="free API key, no card needed: https://build.nvidia.com",
++        cost_note="free credits to start; a card is needed after they run out",
++        base_url="https://integrate.api.nvidia.com/v1",
++        api_mode="chat_completions",
++        prefer_model=("llama", "qwen"),
++    ),
+     Provider(
+         id="openrouter",
+         label="OpenRouter",
+@@ -52,7 +66,7 @@ PROVIDERS: Tuple[Provider, ...] = (
+         probe_url="https://openrouter.ai/api/v1/key",
+         probe_headers=(("Authorization", "Bearer {key}"),),
+         models_path=(),
+-        free_hint="free models exist; get a key at https://openrouter.ai/keys (no card for the free ones)",
++        free_hint="free models, no card needed: https://openrouter.ai/keys",
+         cost_note="free models cost nothing; paid models need credit on the account",
+         base_url="https://openrouter.ai/api/v1",
+         api_mode="chat_completions",
+@@ -66,7 +80,7 @@ PROVIDERS: Tuple[Provider, ...] = (
+         probe_url="https://generativelanguage.googleapis.com/v1beta/models",
+         probe_query="key",
+         models_path=("models",),
+-        free_hint="free tier, no card: https://aistudio.google.com/apikey",
++        free_hint="free tier, no card needed: https://aistudio.google.com/apikey",
+         cost_note="free tier covers ordinary use; heavy use hits a rate limit, not a bill",
+         prefer_model=("flash",),
+     ),
+@@ -78,26 +92,12 @@ PROVIDERS: Tuple[Provider, ...] = (
+         probe_url="https://api.groq.com/openai/v1/models",
+         probe_headers=(("Authorization", "Bearer {key}"),),
+         models_path=("data",),
+-        free_hint="free tier, no card: https://console.groq.com/keys",
++        free_hint="free tier, no card needed: https://console.groq.com/keys",
+         cost_note="free tier with rate limits; no card needed to start",
+         base_url="https://api.groq.com/openai/v1",
+         api_mode="chat_completions",
+         prefer_model=("llama", "qwen", "mixtral"),
+     ),
+-    Provider(
+-        id="nvidia",
+-        label="NVIDIA NIM",
+-        env_var="NVIDIA_API_KEY",
+-        prefixes=("nvapi-",),
+-        probe_url="https://integrate.api.nvidia.com/v1/models",
+-        probe_headers=(("Authorization", "Bearer {key}"),),
+-        models_path=("data",),
+-        free_hint="free developer credits, no card: https://build.nvidia.com",
+-        cost_note="free credits to start; a card is needed after they run out",
+-        base_url="https://integrate.api.nvidia.com/v1",
+-        api_mode="chat_completions",
+-        prefer_model=("llama", "qwen"),
+-    ),
+     Provider(
+         id="huggingface",
+         label="Hugging Face",
+@@ -106,7 +106,7 @@ PROVIDERS: Tuple[Provider, ...] = (
+         probe_url="https://router.huggingface.co/v1/models",
+         probe_headers=(("Authorization", "Bearer {key}"),),
+         models_path=("data",),
+-        free_hint="free tier, no card: https://huggingface.co/settings/tokens",
++        free_hint="free monthly credits, no card needed: https://huggingface.co/settings/tokens",
+         cost_note="free tier with monthly credits; no card to start",
+         base_url="https://router.huggingface.co/v1",
+         api_mode="chat_completions",
+@@ -180,6 +180,7 @@ def usable() -> List[Provider]:
+ 
+ 
+ def free_options() -> List[Provider]:
++    """Providers with a no-card path, in table order: the one the owner already has first."""
+     return [p for p in usable() if "no card" in p.free_hint]
+ 
+ 
+-- 
+2.34.1
+

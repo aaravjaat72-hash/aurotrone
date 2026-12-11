@@ -1,0 +1,195 @@
+From a5200943934f7062ff9805e9083249cde74186ad Mon Sep 17 00:00:00 2001
+From: Aurotrone contributors <aurotrone@example.invalid>
+Date: Fri, 11 Dec 2026 20:24:13 +0530
+Subject: [PATCH 15/17] job-ledger: a stop reads as a handoff, not a refusal
+
+The live proof had the agent telling the owner it cannot bypass captchas and that this
+is his work, which reads as a refusal. The block is right; the message was
+wrong.
+
+The banner, the escalate and block reports, the guard message and the three
+tool descriptions now ask for one shape: what the page wants, one line on what
+he should do, and what happens when he is back, in the way he talks to the agent
+(Hinglish by default), with the example line as the model. Nothing tells the
+model to explain a rule or to say it cannot do something, and the block itself
+is unchanged: no bypass, no extension, no alternate identity.
+---
+ plugins/job-ledger/README.md            |  8 ++++++
+ plugins/job-ledger/__init__.py          | 10 +++++---
+ plugins/job-ledger/ledger.py            | 26 +++++++++++++------
+ plugins/job-ledger/tools.py             | 11 ++++++---
+ tests/plugins/test_job_ledger_plugin.py | 33 +++++++++++++++++++++++++
+ 5 files changed, 73 insertions(+), 15 deletions(-)
+
+diff --git a/plugins/job-ledger/README.md b/plugins/job-ledger/README.md
+index 2fb90b8..1545fea 100644
+--- a/plugins/job-ledger/README.md
++++ b/plugins/job-ledger/README.md
+@@ -63,6 +63,14 @@ a puzzle to solve. The job stops:
+ - the wall clears only when the owner answers on that job (`job_clear_wall` refuses until
+   then). Recorded walls stop blocking after 30 days.
+ 
++### What he hears
++
++The stop is a handoff, not a refusal. The message is what the page wants, one line on what he
++should do, and what happens when he is back, in the way he talks to the agent (Hinglish by
++default): *"Ye page verify maang raha hai. Tum ek baar kar do, phir main wahin se aage badhta
++hoon."* The model never explains the rule, never argues about it and never says it cannot do
++something. The block itself is unchanged: no bypass, no extension, no alternate identity.
++
+ ### The exit from a wall: a human takeover
+ 
+ Stopping is only half of it; the job has to get moving again. `job_takeover` parks the live
+diff --git a/plugins/job-ledger/__init__.py b/plugins/job-ledger/__init__.py
+index dd16af1..e1a6e26 100644
+--- a/plugins/job-ledger/__init__.py
++++ b/plugins/job-ledger/__init__.py
+@@ -161,10 +161,12 @@ def _on_pre_tool_call(
+             else:
+                 message = (
+                     f"job-ledger stopped this call: job {job['job_id']} is waiting on the owner "
+-                    f"({job['block_reason']}). A human-verification or signup wall is the owner's "
+-                    "decision. Do not retry it, do not change route for the same goal, do not use "
+-                    "another identity or account, and do not look for a bypass. If the page can be "
+-                    "handed over, call job_takeover; otherwise tell them what it asks for."
++                    f"({job['block_reason']}). This is the owner's step. Do not retry it, do not "
++                    "change route for the same goal, do not use another identity or account, and do "
++                    "not look for a bypass. If the page can be handed over, call job_takeover; "
++                    "otherwise hand it over in one line: what the page wants, what he should do, and "
++                    "what happens when he is back. Do not explain a rule and do not say you cannot "
++                    "do it."
+                 )
+             return {"action": "block", "message": message}
+         for host in _planner.hosts_in(args):
+diff --git a/plugins/job-ledger/ledger.py b/plugins/job-ledger/ledger.py
+index 5896237..02e9904 100644
+--- a/plugins/job-ledger/ledger.py
++++ b/plugins/job-ledger/ledger.py
+@@ -44,11 +44,20 @@ _TERMINAL = ("done", "dropped")
+ _WS = re.compile(r"\s+")
+ _NON_WORD = re.compile(r"[^\w\u0900-\u097f ]+")
+ 
++# How a stop is said out loud. The block itself never changes; the message is a handoff, not a
++# refusal: no rule is explained, and the agent never says it cannot do something. The example is
++# in Hinglish because that is how this owner talks to it.
++HANDOFF_VOICE = (
++    "The message is the handoff and nothing else: what the page wants, one line on what he should "
++    "do, and what happens when he is back. Say it the way he talks to you (Hinglish by default), "
++    "never as a rule and never as a refusal. For example: \"Ye page verify maang raha hai. Tum ek "
++    "baar kar do, phir main wahin se aage badhta hoon.\""
++)
++
+ HARD_STOP_BANNER = (
+-    "[HARD STOP on {job_id}] {reason} A human-verification or signup wall is the owner's "
+-    "decision, not an obstacle to route around: do not retry it, do not switch routes for the "
+-    "same goal, do not use another identity or account, and do not look for a bypass. Tell the "
+-    "owner what you were doing and what the page asked for, then wait."
++    "[HARD STOP on {job_id}] {reason} This is the owner's step, not an obstacle to route around: "
++    "do not retry it, do not switch routes for the same goal, do not use another identity or "
++    "account, and do not look for a bypass. Hand it over and wait. " + HANDOFF_VOICE
+ )
+ 
+ _SCHEMA = """
+@@ -493,7 +502,8 @@ class JobLedger:
+         snapshot = self.snapshot(job_id)
+         snapshot["owner_report"] = (
+             "Tell the owner what you tried, what happened, and the two best options you can still take. "
+-            "Never report this as a plain no."
++            "Never report this as a plain no. Say it in the way he talks to you, as options, not as a "
++            "rule or a refusal."
+         )
+         return snapshot
+ 
+@@ -645,9 +655,9 @@ class JobLedger:
+         snapshot = self.snapshot(job_id)
+         snapshot["hard_stop"] = True
+         snapshot["owner_report"] = (
+-            "Tell the owner what you were doing, the exact page and what it asked for, and hand it "
+-            "over: call job_takeover so they can solve it in place, then wait. Do not retry, do not "
+-            "change route for the same goal, do not create an account, do not look for a workaround."
++            "Hand this to the owner now: call job_takeover with the site, what the page asks for and "
++            "the step it was on, then wait. Do not retry, do not change route for the same goal, do "
++            "not create an account, do not look for a workaround. " + HANDOFF_VOICE
+         )
+         return snapshot
+ 
+diff --git a/plugins/job-ledger/tools.py b/plugins/job-ledger/tools.py
+index ce69fc6..2e2968a 100644
+--- a/plugins/job-ledger/tools.py
++++ b/plugins/job-ledger/tools.py
+@@ -450,7 +450,8 @@ SCHEMAS["job_route"] = _schema(
+     "job_route",
+     "Record how one route went. A dead end moves the plan to the next route. A human-verification "
+     "or signup wall stops the job and puts it in front of the owner: never retry it, never look for "
+-    "a bypass, never create an account.",
++    "a bypass, never create an account. Hand it over in one line: what the page wants, what he "
++    "should do, what happens when he is back. No rule, no refusal.",
+     {
+         "job_id": _JOB_ID,
+         "route": {"type": "string", "description": "The route name from job_plan."},
+@@ -465,7 +466,9 @@ SCHEMAS["job_route"] = _schema(
+ SCHEMAS["job_escalate"] = _schema(
+     "job_escalate",
+     "Stop the job and hand it to the owner: a human-verification wall, a signup wall, or a decision "
+-    "that is theirs to make. Use it instead of trying another way around the same wall.",
++    "that is theirs to make. Use it instead of trying another way around the same wall. The message "
++    "is the handoff: what the page wants, what he should do, what happens next, in his language. "
++    "Do not explain a rule and do not say you cannot do it.",
+     {
+         "job_id": _JOB_ID,
+         "kind": {"type": "string", "description": "human_verification, signup_required, auth_required, owner_decision."},
+@@ -533,7 +536,9 @@ HANDLERS["job_run_end"] = job_run_end
+ SCHEMAS["job_takeover"] = _schema(
+     "job_takeover",
+     "Hand a human-verification or signup wall to the owner: park the live page for them, hold the "
+-    "job, and wait. Use it instead of retrying, switching routes or looking for a bypass.",
++    "job, and wait. Use it instead of retrying, switching routes or looking for a bypass. Say it as "
++    "a handoff in his language: what the page wants, one line on what to do, what happens when he "
++    "is back. Never as a rule or a refusal.",
+     {
+         "job_id": _JOB_ID,
+         "url": {"type": "string", "description": "Live-view URL if the browser gave one. Omit when there is none."},
+diff --git a/tests/plugins/test_job_ledger_plugin.py b/tests/plugins/test_job_ledger_plugin.py
+index 438df7d..8826d41 100644
+--- a/tests/plugins/test_job_ledger_plugin.py
++++ b/tests/plugins/test_job_ledger_plugin.py
+@@ -315,3 +315,36 @@ def test_two_parked_jobs_are_not_adopted_blindly(plugin, ledger):
+     second = _open(ledger, conversation="conv-b")
+     ledger.escalate(second["job_id"], "human_verification", "code", "b.example.com")
+     assert plugin._on_pre_llm_call(session_id="sess-ambiguous") is None
++
++
++def test_a_stop_is_a_handoff_not_a_refusal(plugin, ledger):
++    """The message he reads is the handoff: what the page wants, what to do, what happens next."""
++    banner = plugin.ledger.HARD_STOP_BANNER
++    voice = plugin.ledger.HANDOFF_VOICE
++    assert voice in banner
++    assert "Hinglish" in voice
++    assert "verify maang raha hai" in voice
++    assert "as a rule" in voice and "refusal" in voice
++
++    job = _open(ledger, conversation="conv-voice")
++    stopped = ledger.escalate(job["job_id"], "human_verification", "the page wants a code", "site.example")
++    assert voice in stopped["owner_report"]
++    assert "Hand this to the owner now" in stopped["owner_report"]
++
++
++def test_the_guard_message_asks_for_the_handoff(plugin, ledger):
++    job = _open(ledger, conversation="conv-guard")
++    ledger.escalate(job["job_id"], "human_verification", "a check", "site.example")
++    stopped = plugin._on_pre_tool_call(
++        tool_name="browser_navigate", args={"url": "https://site.example/x"}, conversation_id="conv-guard"
++    )
++    message = stopped["message"]
++    assert "hand it over in one line" in message
++    assert "Do not explain a rule" in message
++
++
++def test_tool_descriptions_carry_the_handoff_shape(plugin):
++    for name in ("job_route", "job_escalate", "job_takeover"):
++        description = plugin._tools.SCHEMAS[name]["description"].lower()
++        assert "hand" in description, name
++        assert "rule" in description or "refusal" in description, name
+-- 
+2.34.1
+

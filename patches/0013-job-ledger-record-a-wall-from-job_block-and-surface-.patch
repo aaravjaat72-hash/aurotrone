@@ -1,0 +1,266 @@
+From 0aafa1250076f742026c0ffeb74f07194316ac40 Mon Sep 17 00:00:00 2001
+From: Aurotrone contributors <aurotrone@example.invalid>
+Date: Fri, 11 Dec 2026 20:24:13 +0530
+Subject: [PATCH 13/17] job-ledger: record a wall from job_block, and surface
+ the job in a new session
+
+Two gaps from the proofs, both the same shape: the layer was not doing what the
+model was doing by hand.
+
+1. job_block wrote status 'blocked' and no wall row, so a job that stopped at a
+   verification check left the host open and the record said nothing about a
+   wall. It now classifies its reason: a reason that reads like a verification,
+   signup or login wall goes down the same path job_route and job_escalate use,
+   so the wall is recorded against the host (the host argument, else the first
+   host named in the reason), the job becomes needs_owner, and every later
+   network call to that host is stopped. Anything else still parks the job as
+   blocked and still needs two approaches.
+
+2. After a gateway restart and a real /new, the session id is one the alias
+   table has never seen, so conversation_for fell back to that fresh id, found
+   no job and injected nothing. The record survived and 'hermes job-ledger
+   resume' showed it, but the agent in the new session never heard about the
+   job the owner has to act on. pre_llm_call now adopts: with exactly one job
+   parked on the owner it binds that job to the session and injects it, and
+   with no parked job it adopts a single open job. Two parked jobs, or several
+   open ones, are left alone rather than guessed at.
+---
+ plugins/job-ledger/__init__.py          | 12 +++--
+ plugins/job-ledger/ledger.py            | 35 +++++++++++++
+ plugins/job-ledger/tools.py             | 40 ++++++++++++---
+ tests/plugins/test_job_ledger_plugin.py | 68 +++++++++++++++++++++++++
+ 4 files changed, 146 insertions(+), 9 deletions(-)
+
+diff --git a/plugins/job-ledger/__init__.py b/plugins/job-ledger/__init__.py
+index 407b335..1546e8a 100644
+--- a/plugins/job-ledger/__init__.py
++++ b/plugins/job-ledger/__init__.py
+@@ -68,9 +68,15 @@ def _on_pre_llm_call(
+         return None
+     try:
+         conversation = _conversation_of(session_id, conversation_id)
+-        if not conversation:
+-            return None
+-        context = get_ledger().render_for_prompt(conversation)
++        ledger = get_ledger()
++        context = ledger.render_for_prompt(conversation) if conversation else None
++        if not context and not conversation_id:
++            # A new session after a restart knows no conversation. The job waiting on the owner
++            # is the one thing that has to survive that, so it is adopted and injected.
++            adopted = ledger.adopt_open_job(session_id)
++            if adopted:
++                conversation = adopted
++                context = ledger.render_for_prompt(adopted)
+     except Exception:
+         logger.debug("job-ledger: pre_llm_call context failed", exc_info=True)
+         return None
+diff --git a/plugins/job-ledger/ledger.py b/plugins/job-ledger/ledger.py
+index 8a751fa..5896237 100644
+--- a/plugins/job-ledger/ledger.py
++++ b/plugins/job-ledger/ledger.py
+@@ -331,6 +331,41 @@ class JobLedger:
+         ).fetchone()
+         return self.snapshot(str(row["id"])) if row else None
+ 
++    def open_jobs_anywhere(self) -> List[Dict[str, Any]]:
++        """Every unfinished job on this box, newest first, whatever conversation it came from."""
++        rows = self._db().execute(
++            "SELECT id FROM jobs WHERE status IN ('open','blocked','needs_owner') "
++            "ORDER BY updated_at DESC LIMIT 10"
++        ).fetchall()
++        return [self.snapshot(str(r["id"])) for r in rows]
++
++    def adopt_open_job(self, session_id: str) -> Optional[str]:
++        """Give a session with no job of its own the one that is still open.
++
++        A gateway restart and a fresh ``/new`` leave a session id the alias table has never seen,
++        so nothing was injected and the owner heard nothing about the job he has to act on. One
++        job parked on him is adopted even when other work is open, because that is the thing
++        waiting for his hands. With no parked job, a single open job is adopted. Anything
++        ambiguous (two parked, or several open) is left alone rather than guessed at.
++        """
++        if not session_id:
++            return None
++        jobs = self.open_jobs_anywhere()
++        parked = [job for job in jobs if job["status"] in ("needs_owner", "blocked")]
++        if len(parked) == 1:
++            picked = parked[0]
++        elif len(parked) > 1:
++            return None
++        elif len(jobs) == 1:
++            picked = jobs[0]
++        else:
++            return None
++        conversation = str(picked["conversation_id"])
++        if not conversation:
++            return None
++        self.bind_session(session_id, conversation)
++        return conversation
++
+     def open_jobs(self, conversation_id: str) -> List[Dict[str, Any]]:
+         rows = self._db().execute(
+             "SELECT id FROM jobs WHERE conversation_id = ? AND status IN ('open','blocked','needs_owner') "
+diff --git a/plugins/job-ledger/tools.py b/plugins/job-ledger/tools.py
+index 0287f2d..ce69fc6 100644
+--- a/plugins/job-ledger/tools.py
++++ b/plugins/job-ledger/tools.py
+@@ -9,6 +9,7 @@ from __future__ import annotations
+ 
+ from typing import Any, Dict, List, Optional
+ 
++from . import planner as _planner
+ from . import schedule as _schedule
+ from .ledger import LedgerError, dump
+ from .store import get_ledger
+@@ -120,13 +121,31 @@ def job_answer(args: Dict[str, Any], **kwargs: Any) -> str:
+ 
+ 
+ def job_block(args: Dict[str, Any], **kwargs: Any) -> str:
++    """Park a job. A reason that names a verification, signup or auth wall is not a plain block.
++
++    The model recognising a wall is not the layer enforcing it: if the reason reads like a wall
++    it goes down the same path job_route and job_escalate use, so the wall is recorded against
++    the host, the job becomes needs_owner and the host is stopped for every later call.
++    """
+     conversation_id = _conversation(kwargs)
+     tried = args.get("tried")
+     if isinstance(tried, str):
+         tried = [line for line in tried.split("\n") if line.strip()]
++    reason = str(args.get("reason") or "")
+     try:
+         job_id = _job_id(args, conversation_id)
+-        job = get_ledger().block(job_id, str(args.get("reason") or ""), tried or [])
++        ledger = get_ledger()
++        category = _planner.classify_failure(reason)
++        if category in _WALL_CATEGORIES:
++            host = str(args.get("host") or "") or _planner.host_of(reason)
++            job = ledger.escalate(job_id, category, reason, host)
++            for attempt in tried or []:
++                ledger.record_attempt(job_id, "tried", False, str(attempt))
++            job["wall"] = {"host": host, "category": category}
++            job["routed"] = "wall"
++        else:
++            job = ledger.block(job_id, reason, tried or [])
++            job["routed"] = "blocked"
+     except LedgerError as err:
+         return _fail(str(err))
+     return dump({"job": job, "owner_report": job.get("owner_report", "")})
+@@ -363,18 +382,21 @@ SCHEMAS: Dict[str, Dict[str, Any]] = {
+     ),
+     "job_block": _schema(
+         "job_block",
+-        "Park a job you cannot finish, with at least two approaches you actually tried and what "
+-        "happened. Use it only after trying another way; it exists so the owner gets options instead "
+-        "of a refusal.",
++        "Park a job you cannot finish, with the approaches you actually tried and what happened. "
++        "Use it only after trying another way; it exists so the owner gets options instead of a "
++        "refusal. If the reason is a verification check, a signup or a login wall, this records the "
++        "wall against the host and puts the job in front of the owner, so say plainly what the page "
++        "asked for.",
+         {
+             "job_id": _JOB_ID,
+             "reason": {"type": "string", "description": "Why it cannot be finished, in one sentence."},
+             "tried": {
+                 "type": "array", "items": {"type": "string"},
+-                "description": "At least two: each approach and what happened when you tried it.",
++                "description": "Each approach and what happened when you tried it. Two or more unless a wall stopped you.",
+             },
++            "host": {"type": "string", "description": "Optional: the site that showed the wall."},
+         },
+-        ["reason", "tried"],
++        ["reason"],
+     ),
+     "job_finish": _schema(
+         "job_finish",
+@@ -388,6 +410,12 @@ SCHEMAS: Dict[str, Dict[str, Any]] = {
+     ),
+ }
+ 
++# Reasons that are a wall in front of a person, not a dead end: a check only a human can pass, a
++# signup the agent must not perform, or a login it has no credentials for.
++_WALL_CATEGORIES = (
++    _planner.HUMAN_VERIFICATION, _planner.SIGNUP_REQUIRED, _planner.AUTH_REQUIRED,
++)
++
+ HANDLERS = {
+     "job_open": job_open,
+     "job_status": job_status,
+diff --git a/tests/plugins/test_job_ledger_plugin.py b/tests/plugins/test_job_ledger_plugin.py
+index cea8767..438df7d 100644
+--- a/tests/plugins/test_job_ledger_plugin.py
++++ b/tests/plugins/test_job_ledger_plugin.py
+@@ -247,3 +247,71 @@ def test_register_gives_every_tool_a_string_name(plugin):
+     assert sorted(names) == sorted(set(names)), "a tool name was registered twice"
+     assert set(names) == set(plugin._tools.SCHEMAS) == set(plugin._tools.HANDLERS)
+     assert len(names) == len(plugin._tools.SCHEMAS)
++
++
++def test_job_block_routes_a_wall_through_the_wall_path(plugin, ledger):
++    """A wall recorded by job_block has to leave the same trace job_route does."""
++    job = _open(ledger, conversation="conv-wall")
++    out = json.loads(plugin.tools.job_block(
++        {
++            "reason": "https://book.example.com/slot shows a reCAPTCHA before it will take the slot",
++            "tried": ["opened the booking page in the browser"],
++        },
++        conversation_id="conv-wall",
++    ))
++    assert out["job"]["status"] == "needs_owner", out
++    assert out["job"]["routed"] == "wall"
++    wall = ledger.wall_for("book.example.com")
++    assert wall is not None and wall["category"] == "human_verification", wall
++    assert ledger.snapshot(job["job_id"])["status"] == "needs_owner"
++
++    blocked = plugin._on_pre_tool_call(
++        tool_name="browser_navigate",
++        args={"url": "https://book.example.com/slot"},
++        conversation_id="conv-wall",
++    )
++    assert blocked and blocked["action"] == "block", blocked
++
++
++def test_job_block_treats_a_login_wall_as_the_owners_step(plugin, ledger):
++    _open(ledger, conversation="conv-login")
++    out = json.loads(plugin.tools.job_block(
++        {"reason": "the page says please log in to continue", "tried": ["opened the page"]},
++        conversation_id="conv-login",
++    ))
++    assert out["job"]["status"] == "needs_owner", out
++    assert out["job"]["wall"]["category"] == "auth_required"
++
++
++def test_job_block_still_parks_an_ordinary_dead_end(plugin, ledger):
++    _open(ledger, conversation="conv-plain")
++    out = json.loads(plugin.tools.job_block(
++        {"reason": "the office is closed for the holidays", "tried": ["called", "checked the site"]},
++        conversation_id="conv-plain",
++    ))
++    assert out["job"]["status"] == "blocked", out
++    assert out["job"]["routed"] == "blocked"
++
++
++def test_a_new_session_adopts_the_job_waiting_on_the_owner(plugin, ledger):
++    """After a restart and a fresh /new the session id is new, and the job must still surface."""
++    job = _open(ledger, conversation="conv-old")
++    ledger.escalate(job["job_id"], "human_verification", "the page wants a code", "book.example.com")
++    injected = plugin._on_pre_llm_call(session_id="sess-brand-new")
++    assert injected and job["job_id"] in injected["context"], injected
++    assert "needs_owner" in injected["context"]
++    assert ledger.conversation_for("sess-brand-new") == "conv-old"
++
++
++def test_a_new_session_adopts_a_single_open_job(plugin, ledger):
++    job = _open(ledger, conversation="conv-mid")
++    injected = plugin._on_pre_llm_call(session_id="sess-mid-new")
++    assert injected and job["job_id"] in injected["context"], injected
++
++
++def test_two_parked_jobs_are_not_adopted_blindly(plugin, ledger):
++    first = _open(ledger, conversation="conv-a")
++    ledger.escalate(first["job_id"], "human_verification", "code", "a.example.com")
++    second = _open(ledger, conversation="conv-b")
++    ledger.escalate(second["job_id"], "human_verification", "code", "b.example.com")
++    assert plugin._on_pre_llm_call(session_id="sess-ambiguous") is None
+-- 
+2.34.1
+

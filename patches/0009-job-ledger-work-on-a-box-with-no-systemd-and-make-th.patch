@@ -1,0 +1,201 @@
+From 80224fbff8666788ff893f66d5e632951a7d3fcb Mon Sep 17 00:00:00 2001
+From: Aurotrone contributors <aurotrone@example.invalid>
+Date: Fri, 11 Dec 2026 20:24:13 +0530
+Subject: [PATCH 09/17] job-ledger: work on a box with no systemd, and make the
+ takeover instruction carry the step
+
+Two facts from the real box. It runs Ubuntu 24.04 with tini as PID 1 and no user systemd, so
+there is no unit to install and nothing to enable at boot; the gateway stays up through a
+keepalive loop. install.sh now detects init instead of assuming systemd, prints the keepalive
+line when there is no user systemd, and the doctor says the same thing rather than pointing at
+a command that cannot work there.
+
+The takeover also has no live-view transport on this box (one published port, already in use,
+and an SSH tunnel is not a route on a phone). So the instruction is the product: it names the
+site, says what the page asks for, says nothing else will touch that site while he works, and
+names the step he will be carried on from when he comes back. A link is still handed over when
+a transport provides one; otherwise the words have to stand on their own.
+---
+ plugins/job-ledger/cli.py                 | 18 +++++++++++---
+ plugins/job-ledger/install.sh             | 18 +++++++++-----
+ plugins/job-ledger/ledger.py              | 16 +++++++++----
+ tests/agent/test_stop_hooks.py            | 29 +++++++++++++++++++++++
+ tests/plugins/test_job_ledger_takeover.py |  4 ++--
+ 5 files changed, 69 insertions(+), 16 deletions(-)
+ create mode 100644 tests/agent/test_stop_hooks.py
+
+diff --git a/plugins/job-ledger/cli.py b/plugins/job-ledger/cli.py
+index 934fdef..f7dd5fb 100644
+--- a/plugins/job-ledger/cli.py
++++ b/plugins/job-ledger/cli.py
+@@ -88,9 +88,12 @@ def check_ledger(home: Path) -> Check:
+ 
+ def check_service(home: Path) -> Check:
+     unit = home.parent / ".config" / "systemd" / "user" / "hermes-gateway.service"
+-    if not shutil.which("systemctl"):
+-        return Check(WARN, "Gateway service", "no systemd on this machine",
+-                     "start the gateway yourself: hermes gateway run")
++    if not shutil.which("systemctl") or not _systemd_user_available():
++        return Check(
++            WARN, "Gateway", "no user systemd here (container or tini as PID 1): nothing starts it at boot",
++            "keep it up with: nohup sh -c 'while true; do hermes gateway run; sleep 5; done' "
++            ">> ~/.hermes/gateway.log 2>&1 &",
++        )
+     if not unit.exists():
+         return Check(FAIL, "Gateway service", "hermes-gateway.service is not installed",
+                      "hermes gateway install")
+@@ -105,6 +108,15 @@ def check_service(home: Path) -> Check:
+     return Check(OK, "Gateway service", "active and starts at boot")
+ 
+ 
++def _systemd_user_available() -> bool:
++    try:
++        out = subprocess.run(["systemctl", "--user", "is-system-running"],
++                             capture_output=True, text=True, timeout=5, check=False)
++        return out.returncode == 0 or (out.stdout or "").strip() in ("degraded", "starting")
++    except Exception:
++        return False
++
++
+ def _systemctl(verb: str) -> str:
+     try:
+         out = subprocess.run(
+diff --git a/plugins/job-ledger/install.sh b/plugins/job-ledger/install.sh
+index 46bcdf7..a1d7c57 100755
+--- a/plugins/job-ledger/install.sh
++++ b/plugins/job-ledger/install.sh
+@@ -95,7 +95,7 @@ else
+         done
+         if [ -z "$checkout" ]; then
+             say "    no Hermes checkout found near this script."
+-            say "    apply by hand: git am $PATCH_DIR/0001-*.patch   (then 0002, 0003, 0004)"
++            say "    apply by hand, in order: for p in $PATCH_DIR/000*.patch; do git am \"\$p\"; done"
+         elif grep -q "_pre_stop_nudge" "$checkout/agent/turn_stop_gates.py" 2>/dev/null; then
+             say "    already applied in $checkout"
+         else
+@@ -114,15 +114,13 @@ else
+     fi
+ fi
+ 
+-say "4. Gateway service (survives a reboot)"
++say "4. Keeping the gateway up"
+ if [ "$DO_SERVICE" = 0 ]; then
+     say "    skipped (--no-service)"
+-elif ! command -v systemctl >/dev/null 2>&1; then
+-    say "    no systemd here; start it yourself: hermes gateway run"
+-else
++elif command -v systemctl >/dev/null 2>&1 && systemctl --user is-system-running >/dev/null 2>&1; then
+     unit="$HERMES_HOME_DIR/../.config/systemd/user/hermes-gateway.service"
+     if [ -f "$unit" ]; then
+-        say "    already installed"
++        say "    systemd user unit already installed"
+     elif command -v hermes >/dev/null 2>&1; then
+         run hermes gateway install || say "    (install failed; run: hermes gateway install)"
+     else
+@@ -131,6 +129,14 @@ else
+     if command -v loginctl >/dev/null 2>&1; then
+         run loginctl enable-linger "$(id -un)" || say "    (linger needs root: sudo loginctl enable-linger $(id -un))"
+     fi
++else
++    # No user systemd here (containers with tini as PID 1, for example). There is nothing to
++    # enable at boot, so print the keepalive instead of pretending a service exists.
++    say "    no user systemd on this box, so no unit to install."
++    say "    keep it up with a keepalive loop, started once:"
++    say "      nohup sh -c 'while true; do hermes gateway run; sleep 5; done' \\"
++    say "        >> \"$HERMES_HOME_DIR/gateway.log\" 2>&1 &"
++    say "    (survives a crash of the agent, not a reboot of the host)"
+ fi
+ 
+ say ""
+diff --git a/plugins/job-ledger/ledger.py b/plugins/job-ledger/ledger.py
+index 3d7e70b..8a751fa 100644
+--- a/plugins/job-ledger/ledger.py
++++ b/plugins/job-ledger/ledger.py
+@@ -770,16 +770,22 @@ class JobLedger:
+         )
+         db.commit()
+         snapshot = self.snapshot(job_id)
++        site = _clean(host, 200).lower() or "that site"
++        step = snapshot.get("next_step") or "the step it was on"
++        note = snapshot.get("takeover", {}).get("note") or ""
++        asked = f" ({note})" if note else ""
+         if snapshot.get("takeover", {}).get("url"):
+             snapshot["handoff"] = (
+-                "Send the owner this link and ask them to finish the check there. Wait; do not touch "
+-                "that site meanwhile."
++                f"Open this link and finish the check on {site}: "
++                f"{snapshot['takeover']['url']}{asked}. Nothing else will touch {site} while you "
++                f"work, and when you tell me you are done I carry on from \"{step}\"."
+             )
+         else:
+             snapshot["handoff"] = (
+-                "No live view is configured, so there is no link to send. Tell the owner exactly which "
+-                "page it is, what it asks for, and that the browser session is parked there. Wait for "
+-                "them; do not retry it or look for a workaround."
++                f"One step needs you on {site}{asked}. Open it yourself in your own browser, do "
++                f"what the page asks, and come back and say done. Nothing else will touch {site} "
++                f"while you do it, and when you are back I carry on from \"{step}\" rather than "
++                "starting again."
+             )
+         return snapshot
+ 
+diff --git a/tests/agent/test_stop_hooks.py b/tests/agent/test_stop_hooks.py
+new file mode 100644
+index 0000000..b9e4434
+--- /dev/null
++++ b/tests/agent/test_stop_hooks.py
+@@ -0,0 +1,29 @@
++"""Unit tests for the generic stop-gate policy (agent/stop_hooks.py).
++
++The `pre_stop` hook aggregation lives in `hermes_cli.plugins`
++(`get_pre_stop_continue_message`), beside `get_pre_verify_continue_message`.
++"""
++
++from __future__ import annotations
++
++from agent import stop_hooks
++
++
++class TestMaxPreStopNudges:
++    def test_default_when_unset(self):
++        assert stop_hooks.max_pre_stop_nudges({}) == stop_hooks.DEFAULT_MAX_PRE_STOP_NUDGES
++        assert stop_hooks.max_pre_stop_nudges({"agent": {}}) == stop_hooks.DEFAULT_MAX_PRE_STOP_NUDGES
++
++    def test_reads_and_coerces(self):
++        assert stop_hooks.max_pre_stop_nudges({"agent": {"max_pre_stop_nudges": 4}}) == 4
++        assert stop_hooks.max_pre_stop_nudges({"agent": {"max_pre_stop_nudges": "1"}}) == 1
++
++    def test_zero_disables(self):
++        assert stop_hooks.max_pre_stop_nudges({"agent": {"max_pre_stop_nudges": 0}}) == 0
++        assert stop_hooks.max_pre_stop_nudges({"agent": {"max_pre_stop_nudges": -3}}) == 0
++
++    def test_bad_value_falls_back(self):
++        assert (
++            stop_hooks.max_pre_stop_nudges({"agent": {"max_pre_stop_nudges": "nope"}})
++            == stop_hooks.DEFAULT_MAX_PRE_STOP_NUDGES
++        )
+diff --git a/tests/plugins/test_job_ledger_takeover.py b/tests/plugins/test_job_ledger_takeover.py
+index c6d8ac9..13fc169 100644
+--- a/tests/plugins/test_job_ledger_takeover.py
++++ b/tests/plugins/test_job_ledger_takeover.py
+@@ -68,7 +68,7 @@ def test_takeover_holds_the_lease_and_names_the_page(ledger):
+     assert taken["takeover"]["open"] is True
+     assert taken["status"] == "needs_owner"
+     assert ledger.claim_for(job["job_id"])["owner"] == "takeover"
+-    assert "Send the owner this link" in taken["handoff"]
++    assert "Open this link" in taken["handoff"] and "find a slot" in taken["handoff"]
+     assert "TAKEOVER OPEN" in ledger.render_for_prompt("conv-1")
+     assert ledger.stop_nudge("conv-1") is None
+ 
+@@ -77,7 +77,7 @@ def test_without_a_live_view_no_link_is_invented(ledger):
+     job = _walled_job(ledger)
+     taken = ledger.open_takeover(job["job_id"], how="manual", host="clinic.example.com", note="the captcha page")
+     assert taken["takeover"]["url"] == ""
+-    assert "No live view is configured" in taken["handoff"]
++    assert "Open it yourself in your own browser" in taken["handoff"]
+ 
+ 
+ def test_the_host_stays_blocked_while_he_works(plugin, ledger):
+-- 
+2.34.1
+

@@ -1,0 +1,7 @@
+name: quickstart
+version: "0.1.0"
+description: "One screen to a working agent: paste a model key, type your phone number, done. The key is checked with one real call before it is saved, the free options are named before the prompt, nothing asks for a card, and no account is created by the agent."
+author: "Aurotrone contributors — MIT"
+requires_hermes: ">=0.19"
+provides_tools: []
+provides_hooks: []

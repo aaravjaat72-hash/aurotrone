@@ -1,0 +1,233 @@
+From c5498791f5ab4b660b2d86e4716594bc9c728587 Mon Sep 17 00:00:00 2001
+From: Aurotrone contributors <aurotrone@example.invalid>
+Date: Fri, 11 Dec 2026 20:24:13 +0530
+Subject: [PATCH 16/17] job-ledger: inspect browser_exec, and log what the hook
+ actually sees
+
+The recorder never fired on the box, and the reason is the tool name: this build
+has no browser_navigate or browser_click. tools/browser_tool.py says the
+built-in browser_* tools are gone and browser_exec is the browser, and the
+registry holds exactly browser_exec, browser_cdp, browser_dialog and
+browser_vault. The matcher keyed on names that do not exist, so detection never
+ran.
+
+browser_exec takes Python for the browser-use helpers, so the code decides:
+goto, click, fill, type, press, submit, new_tab and act are inspected; get_text,
+snapshot, screenshot, get_html, content and evaluate are not. The host comes
+from the code string, which the existing host scan already reads.
+
+Also, so the next proof answers the questions instead of guessing:
+- post_tool_call logs one line per call with the tool name, the argument keys,
+  the result type and its length. JOB_LEDGER_TRACE=0 turns it off.
+- when a browser tool ran and nothing matched, it logs the first 160 characters
+  it scanned and whether the matcher inspected it at all.
+- register() logs the hook names it registered, so the gateway log shows
+  post_tool_call is live at startup.
+
+The marker set is unchanged.
+---
+ plugins/job-ledger/__init__.py         | 34 +++++++++++++++--
+ plugins/job-ledger/walls.py            | 37 +++++++++++++++++--
+ tests/plugins/test_job_ledger_walls.py | 51 ++++++++++++++++++++++++++
+ 3 files changed, 116 insertions(+), 6 deletions(-)
+
+diff --git a/plugins/job-ledger/__init__.py b/plugins/job-ledger/__init__.py
+index e1a6e26..d963a31 100644
+--- a/plugins/job-ledger/__init__.py
++++ b/plugins/job-ledger/__init__.py
+@@ -39,6 +39,7 @@ from .store import get_ledger
+ logger = logging.getLogger(__name__)
+ 
+ _TRUTHY = {"1", "true", "yes", "on"}
++_FALSEY = {"0", "false", "no", "off"}
+ _FAILURE_MARKERS = ('"error"', "Error:", "error:", "Traceback (most recent call last)")
+ 
+ 
+@@ -46,6 +47,10 @@ def _disabled() -> bool:
+     return os.environ.get("JOB_LEDGER_DISABLE", "").lower() in _TRUTHY
+ 
+ 
++def _trace() -> bool:
++    return os.environ.get("JOB_LEDGER_TRACE", "1").lower() not in _FALSEY
++
++
+ def _conversation_of(session_id: str = "", conversation_id: str = "") -> str:
+     ledger = get_ledger()
+     if conversation_id:
+@@ -91,6 +96,17 @@ def _on_post_tool_call(
+     """Record the attempt against the open job, and any challenge page the layer itself saw."""
+     if _disabled() or tool_name.startswith("job_"):
+         return
++    # Proof-of-life line, on by default while the detector is being trusted on a real box: it
++    # shows the hook fired, the tool name the browser really uses, and the shape of what came
++    # back. JOB_LEDGER_TRACE=0 turns it off once that is settled.
++    if _trace():
++        logger.warning(
++            "job-ledger: post_tool_call %s (args=%s; result=%s, %d chars)",
++            tool_name,
++            sorted(args) if isinstance(args, dict) else type(args).__name__,
++            type(result).__name__,
++            len(str(result or "")),
++        )
+     try:
+         conversation = _conversation_of(session_id, conversation_id)
+         ledger = get_ledger()
+@@ -114,8 +130,16 @@ def _note_challenge(
+     job behind it could not be cleared, so it is logged and left alone.
+     """
+     try:
+-        signal = _walls.detect(tool_name, result)
++        inspected = _walls.inspects(tool_name, args)
++        signal = _walls.detect(tool_name, result, args)
+         if not signal:
++            # Evidence for the next proof: says whether the matcher ran at all, and what it read.
++            if _trace() and str(tool_name).startswith(("browser", "page_", "playwright")):
++                head = " ".join(str(result or "").split())[:160]
++                logger.warning(
++                    "job-ledger: no challenge in %s result (inspected=%s; %d chars): %s",
++                    tool_name, inspected, len(str(result or "")), head,
++                )
+             return
+         conversation = _conversation_of(session_id, conversation_id)
+         ledger = get_ledger()
+@@ -265,8 +289,12 @@ def register(ctx) -> None:
+         _cli.dispatch,
+         description="Inspect and resume the jobs this agent is carrying",
+     )
+-    logger.debug(
+-        "job-ledger registered: %d tools, 5 hooks, /job, hermes job-ledger", len(_tools.SCHEMAS)
++    # One line at startup, so the gateway log itself shows the hooks that are live. If
++    # post_tool_call is missing here, no amount of marker work will record a wall.
++    logger.info(
++        "job-ledger registered: %d tools, hooks %s, /job, hermes job-ledger",
++        len(_tools.SCHEMAS),
++        ", ".join(("pre_llm_call", "pre_tool_call", "post_tool_call", "pre_stop", "post_compaction")),
+     )
+ 
+ 
+diff --git a/plugins/job-ledger/walls.py b/plugins/job-ledger/walls.py
+index c7946f3..e3bd1fe 100644
+--- a/plugins/job-ledger/walls.py
++++ b/plugins/job-ledger/walls.py
+@@ -68,11 +68,42 @@ _SPACE = re.compile(r"\s+")
+ MAX_INSPECT_CHARS = 400_000
+ 
+ 
+-def inspects(tool_name: str) -> bool:
++# Hermes drives the web through one tool, ``browser_exec``, which takes Python for the
++# browser-use helpers. There is no browser_navigate or browser_click to match on, so for that
++# tool the decision comes from the code: an action that loads or submits a page is inspected, a
++# read is not.
++_EXEC_TOOL_NAMES = ("browser_exec", "browser-use", "browser_use")
++_ACTION_CALLS = (
++    "goto(", ".goto", "click(", ".click", "fill(", ".fill", "type(", ".type", "press(",
++    ".press", "submit(", ".submit", "new_tab(", "new_page(", "goto_url", "visit(", "act(",
++)
++_READ_CALLS = (
++    "get_text", "snapshot", "screenshot", "get_html", "read_page", "content(", "get_content",
++    "evaluate(", "extract(",
++)
++
++
++def _exec_code(args: Any) -> str:
++    if isinstance(args, dict):
++        for key in ("code", "script", "python"):
++            value = args.get(key)
++            if isinstance(value, str) and value.strip():
++                return value
++    return ""
++
++
++def inspects(tool_name: str, args: Any = None) -> bool:
+     """Whether this tool's result is a page the agent navigated to or submitted."""
+     name = (tool_name or "").strip().lower()
+     if not name:
+         return False
++    if name in _EXEC_TOOL_NAMES or name.endswith("_exec"):
++        code = _exec_code(args).lower()
++        if not code:
++            return False
++        acts = any(call in code for call in _ACTION_CALLS)
++        reads = any(call in code for call in _READ_CALLS)
++        return acts or not reads
+     if not name.startswith(("browser_", "browser-", "playwright_", "page_")):
+         return False
+     if any(word in name for word in _NOT_NAVIGATION_WORDS):
+@@ -96,13 +127,13 @@ def _text_of(result: Any) -> str:
+     return str(result or "")[:MAX_INSPECT_CHARS]
+ 
+ 
+-def detect(tool_name: str, result: Any) -> Optional[str]:
++def detect(tool_name: str, result: Any, args: Any = None) -> Optional[str]:
+     """The matched marker, in a form a person can read, or None when this was not a challenge.
+ 
+     The returned string names the signal and the text that matched, so a false wall can be traced
+     in the log and the marker narrowed instead of argued about.
+     """
+-    if not inspects(tool_name):
++    if not inspects(tool_name, args):
+         return None
+     text = _SPACE.sub(" ", _text_of(result)).lower()
+     if not text.strip():
+diff --git a/tests/plugins/test_job_ledger_walls.py b/tests/plugins/test_job_ledger_walls.py
+index c60469d..22acb40 100644
+--- a/tests/plugins/test_job_ledger_walls.py
++++ b/tests/plugins/test_job_ledger_walls.py
+@@ -142,3 +142,54 @@ def test_a_challenge_with_no_open_job_is_logged_and_dropped(plugin, ledger, capl
+         )
+     assert ledger.wall_for("nowhere.example.com") is None
+     assert any("no open job" in record.getMessage() for record in caplog.records)
++
++
++def test_browser_exec_is_inspected_through_its_code(plugin):
++    """The browser on this box is browser_exec, which takes Python. The code decides."""
++    walls = plugin.walls
++    goto = {"code": "page = new_page()\npage.goto('https://book.example.com/slot')"}
++    click = {"code": "page.click('button#book')"}
++    read = {"code": "print(get_text())"}
++    shot = {"code": "screenshot('x.png')"}
++    assert walls.inspects("browser_exec", goto)
++    assert walls.inspects("browser_exec", click)
++    assert not walls.inspects("browser_exec", read)
++    assert not walls.inspects("browser_exec", shot)
++    assert not walls.inspects("browser_exec", {})
++
++
++def test_a_browser_exec_challenge_is_recorded(plugin, ledger, caplog):
++    job = ledger.open_job("conv-exec", "Book a slot", "A booked slot", ["open the site", "book"])
++    code = {"code": "page = new_page()\npage.goto('https://book.example.com/slot')\nprint(get_text())"}
++    with caplog.at_level("WARNING"):
++        plugin._on_post_tool_call(
++            tool_name="browser_exec", args=code, result=CLOUDFLARE, conversation_id="conv-exec",
++        )
++    wall = ledger.wall_for("book.example.com")
++    assert wall is not None and wall["category"] == "human_verification", wall
++    assert ledger.snapshot(job["job_id"])["status"] == "needs_owner"
++    assert any("post_tool_call browser_exec" in record.getMessage() for record in caplog.records)
++    assert any("wall recorded" in record.getMessage() for record in caplog.records)
++
++
++def test_the_hook_says_what_it_saw_even_when_nothing_matched(plugin, ledger, caplog):
++    ledger.open_job("conv-quiet", "Book a slot", "A booked slot", ["open the site"])
++    code = {"code": "page.goto('https://book.example.com/slot')"}
++    with caplog.at_level("WARNING"):
++        plugin._on_post_tool_call(
++            tool_name="browser_exec", args=code, result="Book a slot: 2 slots free today",
++            conversation_id="conv-quiet",
++        )
++    messages = [record.getMessage() for record in caplog.records]
++    assert any("no challenge in browser_exec result (inspected=True" in message for message in messages), messages
++
++
++def test_tracing_can_be_turned_off(plugin, ledger, caplog, monkeypatch):
++    monkeypatch.setenv("JOB_LEDGER_TRACE", "0")
++    ledger.open_job("conv-silent", "Book a slot", "A booked slot", ["open the site"])
++    with caplog.at_level("WARNING"):
++        plugin._on_post_tool_call(
++            tool_name="browser_exec", args={"code": "page.goto('https://a.example')"},
++            result="nothing here", conversation_id="conv-silent",
++        )
++    assert not any("post_tool_call browser_exec" in record.getMessage() for record in caplog.records)
+-- 
+2.34.1
+
