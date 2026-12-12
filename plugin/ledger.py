@@ -347,6 +347,32 @@ class JobLedger:
         ).fetchall()
         return [self.snapshot(str(r["id"])) for r in rows]
 
+    def job_for(self, conversation_id: str = "", session_id: str = "") -> Optional[Dict[str, Any]]:
+        """The open job a tool call belongs to, resolved as far as the ids allow.
+
+        A call does not always arrive with both ids: one platform passes only a session, and the
+        api_server path has passed neither. So the conversation the call names is tried first,
+        then the session's conversation, and only when the call carries no identity at all is the
+        single open job on the box used. A call that names a place with no job gets None, so an
+        unrelated conversation is never charged with work it did not do.
+        """
+        conversation_id = _clean(conversation_id, 200)
+        session_id = _clean(session_id, 200)
+        if conversation_id:
+            job = self.active_job(conversation_id)
+            if job is not None:
+                return job
+        if session_id:
+            conversation = self.conversation_for(session_id)
+            if conversation:
+                job = self.active_job(conversation)
+                if job is not None:
+                    return job
+        if conversation_id or session_id:
+            return None
+        jobs = self.open_jobs_anywhere()
+        return jobs[0] if len(jobs) == 1 else None
+
     def adopt_open_job(self, session_id: str) -> Optional[str]:
         """Give a session with no job of its own the one that is still open.
 

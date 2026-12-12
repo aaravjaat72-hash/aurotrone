@@ -1,7 +1,7 @@
 From 3e0538676cc84c23c1f81692b9c5ba8d22c0031a Mon Sep 17 00:00:00 2001
 From: Aurotrone contributors <aurotrone@example.invalid>
 Date: Fri, 11 Dec 2026 20:24:13 +0530
-Subject: [PATCH 08/17] quickstart: put the free key the owner already has
+Subject: [PATCH 08/18] quickstart: put the free key the owner already has
  first, and say 'no card' plainly
 
 The owner already has a free NVIDIA NIM key and will reach for it first, so NVIDIA NIM leads the

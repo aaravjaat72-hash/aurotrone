@@ -1,7 +1,7 @@
 From 0a61720ea85cc1f78c4120264aee50af4e936b77 Mon Sep 17 00:00:00 2001
 From: Aurotrone contributors <aurotrone@example.invalid>
 Date: Fri, 11 Dec 2026 20:24:13 +0530
-Subject: [PATCH 12/17] job-ledger doctor: look at the init before calling the
+Subject: [PATCH 12/18] job-ledger doctor: look at the init before calling the
  gateway broken
 
 On a box with tini as PID 1 the doctor checked for a systemd user unit and

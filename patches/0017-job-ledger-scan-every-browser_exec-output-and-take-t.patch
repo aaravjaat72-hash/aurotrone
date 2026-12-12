@@ -1,7 +1,7 @@
 From c28a33153f90aeafaa043c9fe623688889312bba Mon Sep 17 00:00:00 2001
 From: Aurotrone contributors <aurotrone@example.invalid>
 Date: Fri, 11 Dec 2026 20:24:13 +0530
-Subject: [PATCH 17/17] job-ledger: scan every browser_exec output, and take
+Subject: [PATCH 17/18] job-ledger: scan every browser_exec output, and take
  the lecture out of the injected text
 
 Two things from the proof.

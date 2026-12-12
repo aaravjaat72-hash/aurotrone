@@ -1,7 +1,7 @@
 From 7794fc2659addda46c11b17159722b827e11541a Mon Sep 17 00:00:00 2001
 From: Aurotrone contributors <aurotrone@example.invalid>
 Date: Fri, 11 Dec 2026 20:24:13 +0530
-Subject: [PATCH 04/17] job-ledger: park a job until a time and resume it from
+Subject: [PATCH 04/18] job-ledger: park a job until a time and resume it from
  the existing scheduler
 
 Hermes already has the scheduler (ticks, locks, missed-run handling, interrupted-execution

@@ -2,8 +2,8 @@
 
 Two plugins and a patch series for an existing [Hermes Agent](https://github.com/NousResearch/hermes-agent)
 checkout. The patch series was verified against upstream commit
-`2e0157dd930767521e3f9ed1a7f61a7b59a0576d`: all seventeen patches apply in order to that tree, the
-patched core compiles, and 115 tests pass on the result.
+`2e0157dd930767521e3f9ed1a7f61a7b59a0576d`: all eighteen patches apply in order to that tree, the
+patched core compiles, and 118 tests pass on the result.
 
 Patch `0001` is the only change to the agent core and touches four files: `agent/stop_hooks.py`
 (new), `agent/turn_stop_gates.py`, `agent/turn_context.py`, `hermes_cli/plugins.py`. No patch
@@ -15,7 +15,7 @@ touches documentation trees, and none carries a compiled `__pycache__` file.
 install.sh          one command: files, enable, patch series, keepalive, doctor
 plugin/             job-ledger
 plugin-quickstart/  quickstart (hermes quickstart: key, phone, done)
-patches/            seventeen commits, applied in order
+patches/            eighteen commits, applied in order
 ```
 
 | Patch | What it is |
@@ -37,6 +37,7 @@ patches/            seventeen commits, applied in order
 | `0015` | a stop reads as a handoff, not a refusal |
 | `0016` | the recorder inspects `browser_exec` and logs what it sees |
 | `0017` | every `browser_exec` output is scanned; the lecture is out of the injected text |
+| `0018` | a call finds its job when the session and conversation ids do not line up |
 
 ## One command
 

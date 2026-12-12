@@ -1,7 +1,7 @@
 From aeec6b5e96e78d64b08cc3f0acf8a6ad3c4ee0cc Mon Sep 17 00:00:00 2001
 From: Aurotrone contributors <aurotrone@example.invalid>
 Date: Fri, 11 Dec 2026 20:24:13 +0530
-Subject: [PATCH 05/17] job-ledger: one-command install, a plain-words doctor,
+Subject: [PATCH 05/18] job-ledger: one-command install, a plain-words doctor,
  and a resume verb
 MIME-Version: 1.0
 Content-Type: text/plain; charset=UTF-8

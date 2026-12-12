@@ -1,7 +1,7 @@
 From aed1e516c5d889864df947ab0c897e2398653520 Mon Sep 17 00:00:00 2001
 From: Aurotrone contributors <aurotrone@example.invalid>
 Date: Fri, 11 Dec 2026 20:24:13 +0530
-Subject: [PATCH 07/17] quickstart: one screen to a working agent, with no
+Subject: [PATCH 07/18] quickstart: one screen to a working agent, with no
  account creation and no card
 MIME-Version: 1.0
 Content-Type: text/plain; charset=UTF-8

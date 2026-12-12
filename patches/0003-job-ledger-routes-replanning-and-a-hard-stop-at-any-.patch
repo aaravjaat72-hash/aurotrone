@@ -1,7 +1,7 @@
 From 07ab6c6ca4a2e8f133fc99d4106d0fc30d0841c0 Mon Sep 17 00:00:00 2001
 From: Aurotrone contributors <aurotrone@example.invalid>
 Date: Fri, 11 Dec 2026 20:24:13 +0530
-Subject: [PATCH 03/17] job-ledger: routes, replanning, and a hard stop at any
+Subject: [PATCH 03/18] job-ledger: routes, replanning, and a hard stop at any
  human-verification wall
 
 The ledger recorded attempts but had no strategy: two failures read the same whether the page

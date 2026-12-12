@@ -1,7 +1,7 @@
 From d28f45955853574f0896ab510ce474b5b6be3414 Mon Sep 17 00:00:00 2001
 From: Aurotrone contributors <aurotrone@example.invalid>
 Date: Fri, 11 Dec 2026 20:24:13 +0530
-Subject: [PATCH 01/17] stop gates: add a generic pre_stop hook for turns that
+Subject: [PATCH 01/18] stop gates: add a generic pre_stop hook for turns that
  edited no files
 MIME-Version: 1.0
 Content-Type: text/plain; charset=UTF-8

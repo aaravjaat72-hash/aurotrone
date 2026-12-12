@@ -110,7 +110,7 @@ def _on_post_tool_call(
     try:
         conversation = _conversation_of(session_id, conversation_id)
         ledger = get_ledger()
-        job = ledger.active_job(conversation) if conversation else None
+        job = ledger.job_for(conversation_id or conversation, session_id)
         if job is not None:
             ok = not _looks_failed(result)
             note = "" if ok else str(result)[:300]
@@ -143,13 +143,15 @@ def _note_challenge(
             return
         conversation = _conversation_of(session_id, conversation_id)
         ledger = get_ledger()
-        job = ledger.active_job(conversation) if conversation else None
+        job = ledger.job_for(conversation_id or conversation, session_id)
         hosts = _planner.hosts_in(args)
         host = hosts[0] if hosts else _planner.host_of(result)
         if job is None:
             logger.warning(
-                "job-ledger: challenge on %s during %s (%s); no open job to put it in front of",
+                "job-ledger: challenge on %s during %s (%s); no open job for session=%r "
+                "conversation=%r resolved=%r",
                 host or "an unnamed host", tool_name, signal,
+                session_id, conversation_id, conversation,
             )
             return
         if job["status"] == "needs_owner" and ledger.wall_for(host):
@@ -173,7 +175,7 @@ def _on_pre_tool_call(
     try:
         ledger = get_ledger()
         conversation = _conversation_of(session_id, conversation_id)
-        job = ledger.active_job(conversation) if conversation else None
+        job = ledger.job_for(conversation_id or conversation, session_id)
         if job is not None and job["status"] == "needs_owner" and _planner.is_network_call(tool_name, args):
             takeover = job.get("takeover") or {}
             if takeover.get("open"):

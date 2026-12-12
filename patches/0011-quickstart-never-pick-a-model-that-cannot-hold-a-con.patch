@@ -1,7 +1,7 @@
 From fc494e0854876e261e941790f2a2ea29d34eb985 Mon Sep 17 00:00:00 2001
 From: Aurotrone contributors <aurotrone@example.invalid>
 Date: Fri, 11 Dec 2026 20:24:13 +0530
-Subject: [PATCH 11/17] quickstart: never pick a model that cannot hold a
+Subject: [PATCH 11/18] quickstart: never pick a model that cannot hold a
  conversation
 
 NVIDIA offers guard, nemoguard, embed and rerank ids beside its chat models.

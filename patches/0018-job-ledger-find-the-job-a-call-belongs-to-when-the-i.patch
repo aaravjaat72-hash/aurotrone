@@ -1,0 +1,179 @@
+From afc2087a29e62fa79391d27b8924dfd0a2769a84 Mon Sep 17 00:00:00 2001
+From: Aurotrone contributors <aurotrone@example.invalid>
+Date: Fri, 11 Dec 2026 22:53:58 +0530
+Subject: [PATCH 18/18] job-ledger: find the job a call belongs to when the ids
+ do not line up
+
+The proof on the box had a job open in conversation api-4de31e0df8c5a406,
+a challenge correctly detected on 127.0.0.1, and then 'no open job to put it in
+front of'. The wall was found and dropped, so nothing was recorded and the job
+stayed open.
+
+The lookup was the bug: the challenge path resolved the conversation and then
+asked active_job() for it, so a call that arrived without the conversation id,
+or with only a session the alias table did not know yet, found nothing.
+
+ledger.job_for() now resolves in the order the ids allow: the conversation the
+call names, then the session's conversation, then, only when the call carries no
+identity at all, the single open job on the box. A call that names a place with
+no job gets None, so another conversation is never charged with work it did not
+do. The attempt recorder, the challenge recorder and the pre-call guard all use
+it, and the no-job log line now prints the session, conversation and resolved
+values so the next miss is traceable.
+
+Tests reproduce the box case exactly (job under an api- session id, hook called
+with only that session), the no-ids case with one open job, and the ambiguous
+case where two jobs are open and nothing is recorded.
+---
+ plugins/job-ledger/__init__.py           | 10 +++---
+ plugins/job-ledger/ledger.py             | 26 ++++++++++++++
+ tests/plugins/test_job_ledger_planner.py |  3 +-
+ tests/plugins/test_job_ledger_walls.py   | 44 ++++++++++++++++++++++++
+ 4 files changed, 78 insertions(+), 5 deletions(-)
+
+diff --git a/plugins/job-ledger/__init__.py b/plugins/job-ledger/__init__.py
+index aede589..815e07d 100644
+--- a/plugins/job-ledger/__init__.py
++++ b/plugins/job-ledger/__init__.py
+@@ -110,7 +110,7 @@ def _on_post_tool_call(
+     try:
+         conversation = _conversation_of(session_id, conversation_id)
+         ledger = get_ledger()
+-        job = ledger.active_job(conversation) if conversation else None
++        job = ledger.job_for(conversation_id or conversation, session_id)
+         if job is not None:
+             ok = not _looks_failed(result)
+             note = "" if ok else str(result)[:300]
+@@ -143,13 +143,15 @@ def _note_challenge(
+             return
+         conversation = _conversation_of(session_id, conversation_id)
+         ledger = get_ledger()
+-        job = ledger.active_job(conversation) if conversation else None
++        job = ledger.job_for(conversation_id or conversation, session_id)
+         hosts = _planner.hosts_in(args)
+         host = hosts[0] if hosts else _planner.host_of(result)
+         if job is None:
+             logger.warning(
+-                "job-ledger: challenge on %s during %s (%s); no open job to put it in front of",
++                "job-ledger: challenge on %s during %s (%s); no open job for session=%r "
++                "conversation=%r resolved=%r",
+                 host or "an unnamed host", tool_name, signal,
++                session_id, conversation_id, conversation,
+             )
+             return
+         if job["status"] == "needs_owner" and ledger.wall_for(host):
+@@ -173,7 +175,7 @@ def _on_pre_tool_call(
+     try:
+         ledger = get_ledger()
+         conversation = _conversation_of(session_id, conversation_id)
+-        job = ledger.active_job(conversation) if conversation else None
++        job = ledger.job_for(conversation_id or conversation, session_id)
+         if job is not None and job["status"] == "needs_owner" and _planner.is_network_call(tool_name, args):
+             takeover = job.get("takeover") or {}
+             if takeover.get("open"):
+diff --git a/plugins/job-ledger/ledger.py b/plugins/job-ledger/ledger.py
+index e2f24ec..0353ade 100644
+--- a/plugins/job-ledger/ledger.py
++++ b/plugins/job-ledger/ledger.py
+@@ -347,6 +347,32 @@ class JobLedger:
+         ).fetchall()
+         return [self.snapshot(str(r["id"])) for r in rows]
+ 
++    def job_for(self, conversation_id: str = "", session_id: str = "") -> Optional[Dict[str, Any]]:
++        """The open job a tool call belongs to, resolved as far as the ids allow.
++
++        A call does not always arrive with both ids: one platform passes only a session, and the
++        api_server path has passed neither. So the conversation the call names is tried first,
++        then the session's conversation, and only when the call carries no identity at all is the
++        single open job on the box used. A call that names a place with no job gets None, so an
++        unrelated conversation is never charged with work it did not do.
++        """
++        conversation_id = _clean(conversation_id, 200)
++        session_id = _clean(session_id, 200)
++        if conversation_id:
++            job = self.active_job(conversation_id)
++            if job is not None:
++                return job
++        if session_id:
++            conversation = self.conversation_for(session_id)
++            if conversation:
++                job = self.active_job(conversation)
++                if job is not None:
++                    return job
++        if conversation_id or session_id:
++            return None
++        jobs = self.open_jobs_anywhere()
++        return jobs[0] if len(jobs) == 1 else None
++
+     def adopt_open_job(self, session_id: str) -> Optional[str]:
+         """Give a session with no job of its own the one that is still open.
+ 
+diff --git a/tests/plugins/test_job_ledger_planner.py b/tests/plugins/test_job_ledger_planner.py
+index 3158a3a..18dcc20 100644
+--- a/tests/plugins/test_job_ledger_planner.py
++++ b/tests/plugins/test_job_ledger_planner.py
+@@ -112,7 +112,8 @@ def test_a_recorded_wall_blocks_network_calls_anywhere(plugin, ledger):
+     blocked = plugin._on_pre_tool_call(
+         tool_name="web_fetch", args={"url": "https://clinic.example.com/x"}
+     )
+-    assert blocked["action"] == "block" and "wall" in blocked["message"]
++    assert blocked["action"] == "block"
++    assert "waiting on the owner" in blocked["message"] or "wall" in blocked["message"]
+     assert plugin._on_pre_tool_call(tool_name="read_file", args={"path": "/tmp/a"}) is None
+ 
+ 
+diff --git a/tests/plugins/test_job_ledger_walls.py b/tests/plugins/test_job_ledger_walls.py
+index 2860144..670944a 100644
+--- a/tests/plugins/test_job_ledger_walls.py
++++ b/tests/plugins/test_job_ledger_walls.py
+@@ -198,3 +198,47 @@ def test_tracing_can_be_turned_off(plugin, ledger, caplog, monkeypatch):
+             result="nothing here", conversation_id="conv-silent",
+         )
+     assert not any("post_tool_call browser_exec" in record.getMessage() for record in caplog.records)
++
++
++def test_a_challenge_lands_on_the_job_of_the_session_it_happened_in(plugin, ledger, caplog):
++    """The box case: the job's conversation id is the session id, and the hook gets only one."""
++    job = ledger.open_job(
++        "api-4de31e0df8c5a406", "Book a slot", "A booked slot", ["open the site", "book"],
++        session_id="api-4de31e0df8c5a406",
++    )
++    code = {"code": "page.goto('http://127.0.0.1:8080/slot')"}
++    with caplog.at_level("WARNING"):
++        plugin._on_post_tool_call(
++            tool_name="browser_exec", args=code, result={"success": True, "output": CLOUDFLARE},
++            session_id="api-4de31e0df8c5a406", conversation_id="",
++        )
++    assert ledger.snapshot(job["job_id"])["status"] == "needs_owner"
++    wall = ledger.wall_for("127.0.0.1")
++    assert wall is not None and wall["category"] == "human_verification", wall
++    assert any("wall recorded" in record.getMessage() for record in caplog.records)
++
++
++def test_a_challenge_with_no_ids_at_all_lands_on_the_one_open_job(plugin, ledger, caplog):
++    """Some platforms pass neither id. One open job is unambiguous, so the wall goes there."""
++    job = ledger.open_job("conv-only", "Book a slot", "A booked slot", ["open the site"])
++    with caplog.at_level("WARNING"):
++        plugin._on_post_tool_call(
++            tool_name="browser_exec", args={"code": "page.goto('https://a.example/x')"},
++            result={"success": True, "output": CLOUDFLARE},
++        )
++    assert ledger.snapshot(job["job_id"])["status"] == "needs_owner"
++    assert ledger.wall_for("a.example") is not None
++
++
++def test_a_call_from_a_conversation_with_no_job_is_not_charged_to_another(plugin, ledger, caplog):
++    """Two jobs open and a call that names neither: nothing is assumed, nothing is recorded."""
++    first = ledger.open_job("conv-one", "Book a slot", "A booked slot", ["open the site"])
++    ledger.open_job("conv-two", "Other work", "Other goal", ["step"])
++    with caplog.at_level("WARNING"):
++        plugin._on_post_tool_call(
++            tool_name="browser_exec", args={"code": "page.goto('https://c.example/x')"},
++            result={"success": True, "output": CLOUDFLARE},
++        )
++    assert ledger.snapshot(first["job_id"])["status"] == "open"
++    assert ledger.wall_for("c.example") is None
++    assert any("no open job for session=" in record.getMessage() for record in caplog.records)
+-- 
+2.34.1
+

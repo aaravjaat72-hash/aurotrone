@@ -63,7 +63,7 @@ agent core.
 
 ## Tests
 
-`tests/plugins/` and `tests/agent/test_stop_hooks.py` in the patch series: 115 tests, standard
+`tests/plugins/` and `tests/agent/test_stop_hooks.py` in the patch series: 118 tests, standard
 library only. They cover the ledger, the planner and its hard stops, the scheduler bridge, the
 CLI and doctor, the takeover, the challenge detector, quickstart, and the stop gate. Six smoke
 scripts were used during development; the repository ships the unit tests.

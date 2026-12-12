@@ -1,7 +1,7 @@
 From 80224fbff8666788ff893f66d5e632951a7d3fcb Mon Sep 17 00:00:00 2001
 From: Aurotrone contributors <aurotrone@example.invalid>
 Date: Fri, 11 Dec 2026 20:24:13 +0530
-Subject: [PATCH 09/17] job-ledger: work on a box with no systemd, and make the
+Subject: [PATCH 09/18] job-ledger: work on a box with no systemd, and make the
  takeover instruction carry the step
 
 Two facts from the real box. It runs Ubuntu 24.04 with tini as PID 1 and no user systemd, so

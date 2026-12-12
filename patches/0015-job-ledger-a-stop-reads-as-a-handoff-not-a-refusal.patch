@@ -1,7 +1,7 @@
 From a5200943934f7062ff9805e9083249cde74186ad Mon Sep 17 00:00:00 2001
 From: Aurotrone contributors <aurotrone@example.invalid>
 Date: Fri, 11 Dec 2026 20:24:13 +0530
-Subject: [PATCH 15/17] job-ledger: a stop reads as a handoff, not a refusal
+Subject: [PATCH 15/18] job-ledger: a stop reads as a handoff, not a refusal
 
 The live proof had the agent telling the owner it cannot bypass captchas and that this
 is his work, which reads as a refusal. The block is right; the message was

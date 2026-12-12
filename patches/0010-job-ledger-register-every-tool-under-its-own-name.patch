@@ -1,7 +1,7 @@
 From ced3dc9cf58e98d4c1860b59bca6885bff84a441 Mon Sep 17 00:00:00 2001
 From: Aurotrone contributors <aurotrone@example.invalid>
 Date: Fri, 11 Dec 2026 20:24:13 +0530
-Subject: [PATCH 10/17] job-ledger: register every tool under its own name
+Subject: [PATCH 10/18] job-ledger: register every tool under its own name
 
 A tuple was used as a dict key for job_clear_wall, so six tool names were
 registered as a tuple and the registry's sort raised TypeError on the first

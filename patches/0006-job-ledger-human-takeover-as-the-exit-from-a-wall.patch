@@ -1,7 +1,7 @@
 From ae57f1a0a572a030008ac11d5d1179008eca1411 Mon Sep 17 00:00:00 2001
 From: Aurotrone contributors <aurotrone@example.invalid>
 Date: Fri, 11 Dec 2026 20:24:13 +0530
-Subject: [PATCH 06/17] job-ledger: human takeover as the exit from a wall
+Subject: [PATCH 06/18] job-ledger: human takeover as the exit from a wall
 
 Stopping at a captcha was only half the job. A wall left the work parked with a message and no
 way forward, which is where a person gives up on the agent rather than the site.

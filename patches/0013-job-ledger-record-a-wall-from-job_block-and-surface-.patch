@@ -1,7 +1,7 @@
 From 0aafa1250076f742026c0ffeb74f07194316ac40 Mon Sep 17 00:00:00 2001
 From: Aurotrone contributors <aurotrone@example.invalid>
 Date: Fri, 11 Dec 2026 20:24:13 +0530
-Subject: [PATCH 13/17] job-ledger: record a wall from job_block, and surface
+Subject: [PATCH 13/18] job-ledger: record a wall from job_block, and surface
  the job in a new session
 
 Two gaps from the proofs, both the same shape: the layer was not doing what the
